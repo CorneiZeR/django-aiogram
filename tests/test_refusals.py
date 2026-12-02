@@ -46,6 +46,7 @@ ARGUMENTS = {
     'StreamServerTooOldError': {},
     'StreamLagUnknownError': {'key': 'telegram-stream', 'group': 'workers'},
     'ShuttingDownError': {},
+    'RedeliverUpdateError': {'reason': 'deadlock detected'},
     'LoopThreadNotStartedError': {'timeout': 2.5},
     'UnknownApiMethodError': {'function': 'download_file', 'method_count': 331},
     'MalformedEnvelopeError': {'found': 'a decoded str, not a mapping'},

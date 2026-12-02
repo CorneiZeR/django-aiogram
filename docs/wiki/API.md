@@ -437,6 +437,7 @@ from django_aiogram.exceptions import DjangoRedisAiogramError
 | `UnknownApiMethodError` | a call names something that is not a Telegram API method | `function` |
 | `LoopUnavailableError` | there is no event loop this call can use; also a `RuntimeError` | |
 | `ShuttingDownError` | the bot is closing, so the send was refused rather than queued for a loop that will not run it — a webhook view answers 503 on this, and Telegram redelivers | |
+| `RedeliverUpdateError` | raised **by a handler**: its failure passes and running it again is safe, so the webhook view answers 503 and Telegram redelivers the update. Webhook mode only; polling logs it as a failed handler | `reason` |
 | `LoopThreadNotStartedError` | the loop exists but nothing is turning it, so a hand-off would never be stepped | `timeout` |
 | `MalformedEnvelopeError` | a queued payload is not a shape any version of this package wrote | |
 | `WorkerDepthUnavailableError` | `inflight_depth` was asked about a *named* worker on a transport that knows unsettled work by channel or by group member rather than by name | `broker`, `worker` |

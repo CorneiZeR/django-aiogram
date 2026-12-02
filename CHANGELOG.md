@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.3.0 - unreleased
+
+### Added
+
+- **A handler can ask for its update again: `RedeliverUpdateError`.** The webhook view
+  answers 200 to a handler that raised, because a handler that failed once fails the same
+  way on redelivery. Some failures pass -- a deadlock, a database restarting under a
+  deploy, a Redis that was gone for a second -- and only the handler knows which. Raised
+  from such a failure, it makes the view answer 503 so Telegram delivers the update again,
+  with its own WARNING line, `webhook handler asked for the update again`, carrying the
+  handler's `tg_reason` and the failure's traceback. Every other exception still answers 200.
+  Webhook mode only: polling cannot ask Telegram for an update twice, so there it is logged
+  as a failed handler.
+
 ## 5.2.0 - 2026-10-18
 
 Nothing changes for a project using the package: this release is maintenance.
