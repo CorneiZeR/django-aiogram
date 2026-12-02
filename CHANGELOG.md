@@ -1,6 +1,6 @@
 # Changelog
 
-## 5.3.0 - unreleased
+## 5.3.0 - 2026-12-02
 
 ### Added
 
@@ -13,6 +13,16 @@
   handler's `tg_reason` and the failure's traceback. Every other exception still answers 200.
   Webhook mode only: polling cannot ask Telegram for an update twice, so there it is logged
   as a failed handler.
+
+### Infrastructure
+
+- `mypy` targets Python 3.11, the oldest the dependencies it reads support: aiogram 3.32
+  moved to 3.11 and writes its enums as `StrEnum`, which 3.10's stubs do not have, so the
+  lint job failed on code nobody had touched. 3.10 is still supported and still tested, by
+  the unit legs with the aiogram 3.10 resolves; a test keeps the target in step with the
+  installed aiogram's `Requires-Python`.
+- The release pins are refreshed: hatchling 1.33.0 for the backend, and build 1.6.1 with
+  the current tree beneath twine.
 
 ## 5.2.0 - 2026-10-18
 
