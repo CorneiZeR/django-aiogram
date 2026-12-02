@@ -141,6 +141,22 @@ def test_installation_documents_every_extra_and_its_floor():
     assert not missing, f'floors documented nowhere in the wiki: {missing}'
 
 
+def test_installation_documents_every_ceiling_an_extra_sets():
+    """A cap is the number a reader trips over, so it is documented with the floor it bounds.
+
+    `pika<1.5` holds the RabbitMQ extra below the release that deprecates the connection the
+    transport is built on; a reader who installs pika 1.5 by hand should find why on the page
+    they check, not only in `pyproject.toml`.
+    """
+    extras = PYPROJECT.split('[project.optional-dependencies]')[1].split('\n[')[0]
+    capped = re.findall(r'"([\w-]+)(?:\[[\w]+\])?(>=[\d.]+,<[\d.]+)', extras)
+    pages = wiki()
+
+    missing = [f'{name}{spec}' for name, spec in capped if f'{name}{spec}' not in pages]
+
+    assert not missing, f'caps documented nowhere in the wiki: {missing}'
+
+
 def test_a_floor_that_depends_on_the_interpreter_is_documented_against_it():
     """A number is documented; the Python it applies to has to be documented with it.
 
