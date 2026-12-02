@@ -1,6 +1,6 @@
 # Changelog
 
-## 5.3.0 - unreleased
+## 5.3.0 - 2026-12-02
 
 ### Added
 
@@ -13,6 +13,25 @@
   handler's `tg_reason` and the failure's traceback. Every other exception still answers 200.
   Webhook mode only: polling cannot ask Telegram for an update twice, so there it is logged
   as a failed handler.
+
+### Changed
+
+- **The `[rabbitmq]` extra is held below pika 1.5: `pika>=1.3,<1.5`.** pika 1.5.0 deprecates
+  `BlockingConnection`, which the RabbitMQ transport is built on, for a thread-safe
+  `Connection`. Until the transport is ported
+  ([#180](https://github.com/CorneiZeR/django-aiogram/issues/180)), the extra resolves to
+  1.4.x. A project that installed pika 1.5 itself sees its `DeprecationWarning` and nothing
+  worse; pinning it back to 1.4 silences that. Redis, Redis Streams and Kafka are unaffected.
+
+### Infrastructure
+
+- `mypy` targets Python 3.11, the oldest the dependencies it reads support: aiogram 3.32
+  moved to 3.11 and writes its enums as `StrEnum`, which 3.10's stubs do not have, so the
+  lint job failed on code nobody had touched. 3.10 is still supported and still tested, by
+  the unit legs with the aiogram 3.10 resolves; a test keeps the target in step with the
+  installed aiogram's `Requires-Python`.
+- The release pins are refreshed: hatchling 1.33.0 for the backend, and build 1.6.1 with
+  the current tree beneath twine.
 
 ## 5.2.0 - 2026-10-18
 

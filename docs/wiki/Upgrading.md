@@ -11,6 +11,11 @@ a choice: a handler whose failure passes -- a deadlock, a restart -- can raise
 `RedeliverUpdateError` from it, and the webhook view answers 503 so Telegram delivers the
 update again. See **[Webhook](Webhook.md)**.
 
+On RabbitMQ the extra now resolves pika below 1.5 (`pika>=1.3,<1.5`): 1.5 deprecates the
+connection the transport is built on, and the port is
+[#180](https://github.com/CorneiZeR/django-aiogram/issues/180). A project pinning pika itself
+keeps working on 1.5 with a `DeprecationWarning`.
+
 # From 5.1 to 5.2
 
 **Nothing to do.** 5.2 is maintenance: the release workflow, its pins and the linter moved, and
