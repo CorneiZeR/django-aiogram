@@ -178,3 +178,24 @@ def test_a_floor_that_depends_on_the_interpreter_is_documented_against_it():
             f'{specifier} applies {operator} Python {python}; no page says so right after the '
             f'number, in words ({" / ".join(DIRECTIONS[operator])})'
         )
+
+
+def test_mypy_reads_the_installed_aiogram_with_a_python_it_supports():
+    """mypy type-checks against what is installed, so its target has to be a Python that can install it.
+
+    aiogram 3.32 moved to 3.11 and wrote its enums as `StrEnum`; with `python_version = "3.10"`
+    mypy read them through stubs that have no `StrEnum`, and `for member in UpdateType` failed
+    the lint job on code nobody had touched. Read from the installed distribution, so the next
+    floor aiogram raises fails here, with this sentence, rather than as an attribute error.
+    """
+    from importlib.metadata import metadata
+
+    target = re.search(r'\[tool\.mypy\][^\[]*?^python_version = "([\d.]+)"', PYPROJECT, flags=re.MULTILINE | re.DOTALL)
+    assert target, 'pyproject.toml no longer names a python_version for mypy'
+    requires = metadata('aiogram')['Requires-Python'] or ''
+    floors = re.findall(r'>=\s*([\d.]+)', requires)
+    assert floors, f'aiogram states no floor this can read: {requires!r}'
+
+    assert version_tuple(target.group(1)) >= version_tuple(floors[0]), (
+        f'mypy targets Python {target.group(1)}, and the installed aiogram needs {requires}'
+    )

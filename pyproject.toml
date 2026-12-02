@@ -289,8 +289,14 @@ inline-quotes = "single"
 quote-style = "single"
 docstring-code-format = true
 
+# The oldest Python the dependencies `mypy` reads support, not the package's own floor. mypy
+# checks against what is installed, and the lint job installs the newest aiogram -- which from
+# 3.32 needs 3.11 and spells its enums `StrEnum`. Read with 3.10's stubs, `StrEnum` does not
+# exist, every aiogram enum becomes a class of an unknown base, and iterating `UpdateType`
+# stopped type-checking on code nobody touched. 3.10 itself is the unit leg's to prove, with
+# the aiogram that 3.10 resolves; `tests/test_dependency_floors.py` keeps this in step
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 files = ["src"]
 strict = true
 plugins = ["mypy_django_plugin.main"]
