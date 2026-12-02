@@ -52,6 +52,25 @@ class LoopThreadNotStartedError(LoopUnavailableError):
         )
 
 
+class RedeliverUpdateError(DjangoRedisAiogramError):
+    """Raised by a handler: this update failed for a reason that passes, so send it again.
+
+    The webhook view answers 200 to a handler that raised, because a handler that failed once
+    fails the same way on redelivery. Not every failure is that kind: a deadlock, a database
+    restarting under a deploy, a Redis that was unreachable for a second. A handler that knows
+    its failure is one of those -- and that running it again is safe -- raises this, from the
+    failure, and the view answers 503 so Telegram delivers the update again.
+
+    Webhook mode only. A polling deployment cannot ask Telegram for an update twice: there the
+    update is logged as failed, like any other handler error.
+    """
+
+    def __init__(self, reason: str) -> None:
+        """Keep what went wrong, which is what the log line and a test read back."""
+        self.reason = reason
+        super().__init__(f'the handler asked for this update again: {reason}')
+
+
 class DeliveryNotConfiguredError(DjangoRedisAiogramError, ValueError):
     """``DELIVERY`` names something that is not a consumer, or names nothing.
 

@@ -46,7 +46,7 @@ from django_aiogram.config.bots import BOTS_SETTINGS_NAME
 from django_aiogram.config.defaults import DEFAULTS
 from django_aiogram.config.enums import UpdateMode, as_member, choices
 from django_aiogram.config.settings import SETTINGS_NAME, conf
-from django_aiogram.exceptions import LoopUnavailableError
+from django_aiogram.exceptions import LoopUnavailableError, RedeliverUpdateError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -357,7 +357,8 @@ async def telegram_webhook(
     raised — a non-2xx makes Telegram redeliver the same update, and a handler
     that fails once will fail again. A *refusal* is the other case: when nothing
     ran at all, because this process is shutting down, redelivery is exactly
-    what should happen, so that answers 503.
+    what should happen, so that answers 503. So does a handler that raised
+    `RedeliverUpdateError`: it knows its failure passes, which the view cannot.
 
     Awaits the handlers rather than blocking on them: see
     :meth:`~django_aiogram.producer.client.TelegramBot.afeed_update` for what a
@@ -377,6 +378,16 @@ async def telegram_webhook(
         # 2xx would tell it not to. The shutdown window is not a handler that
         # failed, and the two must not answer the same way
         logger.warning('webhook refused an update', extra={'tg_update': update.update_id})
+        return HttpResponse(status=503)
+    except RedeliverUpdateError as redeliver:
+        # the handler's word that this failure passes -- a deadlock, a restart -- and that
+        # running it again is safe; the cause is kept, since that is what anyone reading the
+        # line needs
+        logger.warning(
+            'webhook handler asked for the update again',
+            exc_info=redeliver,
+            extra={'tg_update': update.update_id, 'tg_reason': redeliver.reason},
+        )
         return HttpResponse(status=503)
     except Exception:
         logger.exception('webhook handler failed', extra={'tg_update': update.update_id})

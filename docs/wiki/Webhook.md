@@ -284,6 +284,26 @@ cannot.
 because a handler that failed once will fail the same way on redelivery — that
 is a loop, not a retry. Failures are logged; see **[Logging](Logging.md)**.
 
+A handler that knows better says so. A deadlock, a database restarting under a deploy, a
+Redis that was gone for a second: those pass, and when running the handler again is safe
+it raises `RedeliverUpdateError` from the failure, and the view answers 503 instead:
+
+```python
+from django.db import DatabaseError
+from django_aiogram.exceptions import RedeliverUpdateError
+
+
+@bot.callback_query()
+async def on_press(query: types.CallbackQuery) -> None:
+    try:
+        await apply_press(query)  # idempotent: a press applied once is not applied twice
+    except DatabaseError as error:
+        raise RedeliverUpdateError(type(error).__name__) from error
+```
+
+Webhook mode only: a polling deployment cannot ask Telegram for an update twice, so there
+it is logged as failed like any other handler error.
+
 It answers **503** for the other case: an update that was *refused* rather than
 handled, because nothing ran it. Shutting down is one reason; a loop already closed
 by an earlier `close()` is another, and that one used to answer 200 — so the update
@@ -291,20 +311,21 @@ was lost and Telegram was told not to try again. There redelivery is the point �
 during a rolling restart it is the difference between the update moving to the next
 instance and disappearing into a 200 nobody acted on.
 
-What a POST gets back: **200** handled, or a handler raised; **503** refused, so
-redeliver; **403** the secret does not match — the comparison is on bytes, so a secret
+What a POST gets back: **200** handled, or a handler raised; **503** refused, or the
+handler asked for it again, so redeliver; **403** the secret does not match — the comparison is on bytes, so a secret
 outside ASCII is compared like any other and a matching one passes; **404** the path names a
 bot this deployment does not serve, where redelivery would be Telegram trying for ever;
 **400** the body is not an update Telegram could have sent. Anything that is not a POST gets
 **405**.
 
-All seven reasons for a 503, in the order the view checks them: `ENABLED` is off in this process;
+All eight reasons for a 503, in the order the view checks them: `ENABLED` is off in this process;
 `MODE` cannot be read; `MODE` is not `webhook`, so a worker is polling and two sources of
 updates would be one too many; the bot the path names cannot be resolved; there is no
 `WEBHOOK_SECRET` for it — read only after the mode check, because a polling deployment has no
 reason to set one; building the bot raised `ImproperlyConfigured`, most often a `TOKEN` that
 is missing or malformed; and nothing ran the update — the process is shutting down, its loop
-is closed, or the loop's own thread had not started yet. Each has its own log line, and
+is closed, or the loop's own thread had not started yet; and a handler raised
+`RedeliverUpdateError`. Each has its own log line, and
 **[Troubleshooting](Troubleshooting.md)** lists them.
 
 **Updates are not queued at all.** They go straight from the request to the

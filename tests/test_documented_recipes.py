@@ -463,7 +463,7 @@ PROBE_REFUSALS = (
 )
 
 
-#: the four reasons the webhook view answers 503, each quoted on Troubleshooting so an
+#: the reasons the webhook view answers 503, each quoted on Troubleshooting so an
 #: operator can grep the line they have. Same bidirectional pin as the probe's refusals
 WEBHOOK_REFUSALS = (
     'webhook received an update while the bot is disabled',
@@ -473,6 +473,7 @@ WEBHOOK_REFUSALS = (
     'webhook has no secret to serve this update with',
     'webhook cannot build the bot',
     'webhook refused an update',
+    'webhook handler asked for the update again',
 )
 
 
@@ -504,7 +505,7 @@ def test_every_reason_the_webhook_refuses_is_catalogued(fragment):
 
 
 #: enough to read the count the page states in prose; it is a small number by construction
-NUMBER_WORDS = {'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6, 'seven': 7}
+NUMBER_WORDS = {'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6, 'seven': 7, 'eight': 8}
 
 #: what each of the 503 branches is called on Webhook.md, where the causes are prose
 #: rather than log lines. Ordered as the view checks them, which is what the page claims.
@@ -518,6 +519,7 @@ WEBHOOK_CAUSES = (
     'no `WEBHOOK_SECRET` for it',
     'raised `ImproperlyConfigured`',
     'nothing ran the update',
+    'raised `RedeliverUpdateError`',
 )
 
 

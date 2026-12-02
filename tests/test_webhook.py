@@ -27,7 +27,7 @@ from django_aiogram.consumer.webhook import (
     telegram_webhook,
     webhook_settings,
 )
-from django_aiogram.exceptions import LoopThreadNotStartedError, ShuttingDownError
+from django_aiogram.exceptions import LoopThreadNotStartedError, RedeliverUpdateError, ShuttingDownError
 from django_aiogram.producer.outbound import Outbound
 
 SECRET = 'a-long-random-string'
@@ -210,6 +210,45 @@ def test_a_failing_handler_still_answers_200(monkeypatch, caplog):
 
     assert response.status_code == 200
     assert 'webhook handler failed' in caplog.text
+
+
+@override_settings(TELEGRAM_BOT_DEFAULTS=SETTINGS)
+def test_a_handler_asking_for_the_update_again_answers_503(monkeypatch, caplog):
+    """A failure the handler knows passes -- a deadlock -- is Telegram's to redeliver.
+
+    And the redelivery is handled: the second delivery of the same update runs the handler
+    again and answers 200, which is the whole point of asking.
+    """
+    instance = TelegramBot()
+    attempts = []
+
+    def apply() -> None:
+        if len(attempts) == 1:
+            raise RuntimeError(BOOM)
+
+    @instance.message()
+    async def deadlocked_once(message: types.Message) -> None:
+        attempts.append(message.text)
+        try:
+            apply()
+        except RuntimeError as error:
+            raise RedeliverUpdateError('deadlock detected') from error
+
+    monkeypatch.setattr('django_aiogram.consumer.webhook.bot', instance)
+    try:
+        with caplog.at_level('WARNING', logger='django_aiogram'):
+            first = post(an_update())
+            second = post(an_update())
+    finally:
+        instance.close()
+
+    assert (first.status_code, second.status_code) == (503, 200)
+    assert attempts == ['/start', '/start']
+    (record,) = [r for r in caplog.records if r.getMessage() == 'webhook handler asked for the update again']
+    assert record.levelname == 'WARNING'
+    assert record.tg_reason == 'deadlock detected'
+    assert record.tg_update == 1
+    assert 'webhook handler failed' not in caplog.text
 
 
 @override_settings(TELEGRAM_BOT_DEFAULTS={**SETTINGS, 'ENABLED': False})

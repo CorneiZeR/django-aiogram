@@ -44,7 +44,7 @@ All prefixed with `tg_`, to avoid colliding with `LogRecord` attributes.
 | `tg_correlation_id` | the id every event about one message carries |
 | `tg_attempts` | how many times a bot has failed to start, which is what makes its quarantine wait grow |
 | `tg_control` | a notice on the queue this version does not know, by the word it carried |
-| `tg_reason` | why a bot stopped being served: no longer configured, or reconfigured under it |
+| `tg_reason` | why a bot stopped being served: no longer configured, or reconfigured under it; on `webhook handler asked for the update again`, what the handler gave `RedeliverUpdateError` |
 | `tg_bot` | which bot a line is about, by the alias it is configured under — the section's name, or the identity written out for a bot that came from the database |
 | `tg_intent` | what an operator asked to have done to a bot — `check`, `set_webhook`, `delete_webhook` — on the line saying it failed |
 | `tg_paced_by` | which of two configurations holding one token its rate limit was taken from, on the line reporting that they disagree |
@@ -101,6 +101,7 @@ All prefixed with `tg_`, to avoid colliding with `LogRecord` attributes.
 | `cancelling updates still in flight` | WARNING | a webhook update outlasted the drain at shutdown; its request is answered 503, so Telegram redelivers it rather than a worker hanging on a stopped loop |
 | `webhook is not configured to serve updates` | ERROR | `MODE` or `WEBHOOK_SECRET` could not be read, so the view answered 503 rather than raising an unauthenticated 500 |
 | `webhook refused an update` | WARNING | an update arrived while the process was shutting down; answered 503 so Telegram redelivers it |
+| `webhook handler asked for the update again` | WARNING | a handler raised `RedeliverUpdateError`; answered 503 so Telegram redelivers it. `tg_reason` is what the handler gave, and the traceback is the failure it was raised from |
 | `the event loop thread did not start in time` | WARNING | a webhook process cannot hand updates to its loop; every request is refused with 503 until a thread starts |
 | `the event loop thread is gone; starting another` | WARNING | that thread died and was replaced; the update that lost it was refused |
 | `the event loop thread did not stop in time` | WARNING | it outlived its join at shutdown, so the teardown was skipped and `close()` can be retried |

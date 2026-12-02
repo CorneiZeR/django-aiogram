@@ -188,8 +188,9 @@ that part rather than fail the container over it:
 
 ## The webhook answers 503, or every update 403s
 
-**503** means the view refused the update rather than handling it, so Telegram will
-redeliver — which is what you want. Each reason has its own log line:
+**503** means the view refused the update rather than handling it, or a handler asked for
+it again, so Telegram will redeliver — which is what you want. Each reason has its own log
+line:
 
 - `webhook received an update while the bot is disabled` — `ENABLED` is off here
 - `webhook is not configured to serve updates` — `MODE` cannot be read: an unknown one
@@ -212,6 +213,10 @@ redeliver — which is what you want. Each reason has its own log line:
   already closed by an earlier `close()`, or the loop's own thread had not started yet.
   The closed-loop case is worth knowing about in a web worker that stays up — something
   closed the bot and requests kept arriving
+- `webhook handler asked for the update again` — a handler raised `RedeliverUpdateError`:
+  its failure passes, and running it again is safe. `tg_reason` says what the handler gave,
+  and the traceback carries the failure it was raised from. One line per update is a blip;
+  the same `tg_update` again and again is a failure that does not pass after all
 
 **404** means the path named a bot this deployment does not serve, and it is a 404 rather
 than a 503 on purpose: nothing here can ever handle that update, so redelivery would be
