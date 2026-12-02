@@ -14,6 +14,15 @@
   Webhook mode only: polling cannot ask Telegram for an update twice, so there it is logged
   as a failed handler.
 
+### Changed
+
+- **The `[rabbitmq]` extra is held below pika 1.5: `pika>=1.3,<1.5`.** pika 1.5.0 deprecates
+  `BlockingConnection`, which the RabbitMQ transport is built on, for a thread-safe
+  `Connection`. Until the transport is ported
+  ([#180](https://github.com/CorneiZeR/django-aiogram/issues/180)), the extra resolves to
+  1.4.x. A project that installed pika 1.5 itself sees its `DeprecationWarning` and nothing
+  worse; pinning it back to 1.4 silences that. Redis, Redis Streams and Kafka are unaffected.
+
 ### Infrastructure
 
 - `mypy` targets Python 3.11, the oldest the dependencies it reads support: aiogram 3.32
