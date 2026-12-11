@@ -11,12 +11,13 @@ class QueueRefusedError(BrokerError):
     This transport publishes with ``mandatory`` and publisher confirms on, so a message that
     cannot be routed comes back as an error rather than disappearing. That is a deliberate
     cost: measured, the confirmed, mandatory, persistent publish this transport makes takes
-    323 to 393 microseconds against 15 to 20 for the same publish with only the confirm off.
+    329 to 393 microseconds, where the same publish with only the confirm off returns in 4.3 to
+    4.5 because it does not wait for the broker's answer.
 
     It is what keeps the promise the package already makes everywhere else. ``RPUSH`` answers
     with the new list length, so a Redis publish is acknowledged by the server before
-    ``send()`` returns and a failure raises; ``basic_publish`` without confirms writes to a
-    socket and returns, so a broker that died before persisting the message would lose it in
+    ``send()`` returns and a failure raises; ``basic_publish`` without confirms hands the
+    frames to pika's I/O thread and returns, so a broker that died before persisting the message would lose it in
     silence. Nobody would find out until the message never arrived.
     """
 

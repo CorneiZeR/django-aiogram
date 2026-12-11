@@ -4,6 +4,25 @@ What each major release changed, newest first — so an upgrade is read from the
 the lowest section that applies to the version you are on and work **up** the page, one release
 at a time: each covers a single hop and assumes the ones below it are done.
 
+# From 5.3 to 5.4
+
+**On RabbitMQ, upgrade pika to 1.5 or newer** — the extra now asks for `pika>=1.5`, so installing
+the release does it unless something else pins pika lower. Nothing to rename and nothing to
+configure. The transport moved off `BlockingConnection`, which pika 1.5 deprecates and 2.0
+removes, onto the thread-safe `Connection`: a process now holds one connection for each
+`RABBITMQ_URL` rather than one per thread, so expect fewer connections in the management UI and
+a channel per thread on each of them.
+
+One behaviour is new: `RABBITMQ_TIMEOUT` now also bounds the wait for a publish's confirm, and a
+broker that has not answered within it raises `TimeoutError` from `send()`. Before, only a
+*blocked* connection had a deadline. See **[RabbitMQ](RabbitMQ.md)**.
+
+And one is worth checking if a queue can build a deep backlog: with `RABBITMQ_PREFETCH` at its
+unlimited default, the consumer's process now receives the backlog into memory instead of leaving
+it in the socket's buffers. Setting a prefetch caps it; the RabbitMQ page says how high.
+
+Redis, Redis Streams and Kafka are unaffected.
+
 # From 5.2 to 5.3
 
 **Nothing to do.** Every handler that raises still answers 200, as before. What is new is
@@ -11,10 +30,10 @@ a choice: a handler whose failure passes -- a deadlock, a restart -- can raise
 `RedeliverUpdateError` from it, and the webhook view answers 503 so Telegram delivers the
 update again. See **[Webhook](Webhook.md)**.
 
-On RabbitMQ the extra now resolves pika below 1.5 (`pika>=1.3,<1.5`): 1.5 deprecates the
-connection the transport is built on, and the port is
-[#180](https://github.com/CorneiZeR/django-aiogram/issues/180). A project pinning pika itself
-keeps working on 1.5 with a `DeprecationWarning`.
+On RabbitMQ the extra resolved pika below 1.5 (`pika>=1.3,<1.5`): 1.5 deprecated the
+connection the transport was built on, and the port was
+[#180](https://github.com/CorneiZeR/django-aiogram/issues/180), which 5.4 ships. A project pinning
+pika itself kept working on 1.5 with a `DeprecationWarning`.
 
 # From 5.1 to 5.2
 

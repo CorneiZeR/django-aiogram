@@ -75,7 +75,8 @@ def keyword_args(call):
 
 
 MEASUREMENT = 'scripts/measurements/amqp_driver_choice.py'
-TRANSPORT = 'src/django_aiogram/broker/rabbitmq/broker.py'
+#: the module whose ``basic_publish`` every publish of the transport goes through
+TRANSPORT = 'src/django_aiogram/broker/rabbitmq/client.py'
 
 
 @pytest.mark.parametrize('source', [MEASUREMENT, TRANSPORT])
@@ -232,8 +233,16 @@ def test_the_aio_pika_row_publishes_the_same_promise():
     """
     tree = parsed('scripts/measurements/amqp_driver_choice.py')
     # the exchange's method, not any call spelled `publish`: the script also has an inner
-    # coroutine of that name, and matching it would assert about the wrong thing
-    published = [call for call in calls_to(tree, 'publish') if isinstance(call.func, ast.Attribute)]
+    # coroutine of that name, and the pika rows call the transport's own `ThreadChannel.publish`,
+    # whose flags live in the transport and are asserted there -- matching either would assert
+    # about the wrong thing
+    published = [
+        call
+        for call in calls_to(tree, 'publish')
+        if isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Attribute)
+        and call.func.value.attr == 'default_exchange'
+    ]
     assert published, 'the script no longer publishes through an exchange'
 
     for call in published:

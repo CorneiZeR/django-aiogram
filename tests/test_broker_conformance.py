@@ -264,7 +264,8 @@ def _against_rabbitmq(path):
 
     from django_aiogram.broker.rabbitmq.client import close_connections
 
-    scrub = pika.BlockingConnection(pika.URLParameters(AMQP_URL)).channel()
+    scrubbing = pika.Connection(pika.URLParameters(AMQP_URL))
+    scrub = scrubbing.channel()
     for queue in (AMQP_QUEUE, SECOND_QUEUE):
         scrub.queue_delete(queue=queue)
     with override_settings(TELEGRAM_BOT_DEFAULTS=SETTINGS):
@@ -276,7 +277,7 @@ def _against_rabbitmq(path):
             close_connections()
             for queue in (AMQP_QUEUE, SECOND_QUEUE):
                 scrub.queue_delete(queue=queue)
-            scrub.connection.close()
+            scrubbing.close()
 
 
 @pytest.fixture

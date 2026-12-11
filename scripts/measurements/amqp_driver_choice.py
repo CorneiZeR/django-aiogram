@@ -13,6 +13,11 @@ comparing ``basic_publish`` with ``default_exchange.publish`` put a confirmed pu
 fire-and-forget and read as a 15x difference in the driver. Most of it was the promise. Both are
 measured here with confirms off and on.
 
+The pika rows are the transport's own path: pika's thread-safe ``Connection``, a raw
+``basic_publish`` for the unconfirmed row and the transport's
+:class:`~django_aiogram.broker.rabbitmq.client.ThreadChannel` for the confirmed one, which waits
+for the broker's answer the way ``publish`` does.
+
 Run it against a throwaway broker:
 
     python -m venv .measure && .measure/bin/pip install pika aio-pika
@@ -32,8 +37,10 @@ from typing import NamedTuple
 import aio_pika
 import pika
 from aio_pika.abc import AbstractChannel
-from pika.adapters.blocking_connection import BlockingChannel
+from pika.adapters.thread_safe_connection import Channel, Connection
 from scripts.measurements._timing import ROUNDS, configure_reporting, logger, measure, report, run_name
+
+from django_aiogram.broker.rabbitmq.client import ThreadChannel
 
 #: a throwaway broker, overridable because a reader's port is their own business
 URL = os.environ.get('DJANGO_AIOGRAM_TEST_AMQP_URL', 'amqp://guest:guest@127.0.0.1:5673/')
@@ -46,12 +53,8 @@ BODY = b'{"function": "send_message", "chat_id": 1}'
 #: package makes -- the same mistake as putting a confirmed publish next to a fire-and-forget
 #: one, one level down. Held constant across every row so that only the confirm varies.
 PERSISTENT = pika.DeliveryMode.Persistent
-
-#: the bridged rows' channels and the connections behind them, on the pool's single worker: both
-#: rows run there, each wanting a channel of its own, and a connection can only be closed by the
-#: thread that owns it. The connections are kept separately because one may exist without a
-#: channel -- `channel()` is a round trip and can fail
-_bridged = threading.local()
+#: how long the confirmed rows wait for an answer, as `RABBITMQ_TIMEOUT` bounds the transport's
+DEADLINE = 30.0
 
 
 def main() -> None:
@@ -63,34 +66,26 @@ def main() -> None:
     second one raised. The rule is that a failed run leaves the broker as it was found too.
     """
     configure_reporting()
-    plain, confirming = _pika_channels()
+    connection, plain, confirming = _pika_channels()
     try:
-        loop, runner, connection, unconfirmed_channel, confirmed_channel = _aio_pika_channels()
+        loop, runner, aio_connection, unconfirmed_channel, confirmed_channel = _aio_pika_channels()
         try:
-            _report(plain, confirming, loop, unconfirmed_channel, confirmed_channel)
+            _report(Channels(plain, confirming, unconfirmed_channel, confirmed_channel), loop)
         finally:
-            _tear_down_aio_pika(loop, runner, connection)
+            _tear_down_aio_pika(loop, runner, aio_connection)
     finally:
-        _tear_down_pika(plain, confirming)
+        _tear_down_pika(connection, plain)
 
 
-def _report(
-    plain: BlockingChannel,
-    confirming: BlockingChannel,
-    loop: asyncio.AbstractEventLoop,
-    unconfirmed_channel: AbstractChannel,
-    confirmed_channel: AbstractChannel,
-) -> None:
+def _report(channels: 'Channels', loop: asyncio.AbstractEventLoop) -> None:
     """Time every row and say what the numbers decide.
 
     The executor for the bridged rows is made and unmade here, because that is the whole of its
-    life: one worker, so the pika connections it opens have a nameable thread to be closed on.
+    life. One worker, so the row measures one hand-off rather than an average over however many
+    threads a default pool grew.
     """
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='bridged') as pool:
-        try:
-            _time_them(Channels(plain, confirming, unconfirmed_channel, confirmed_channel), loop, pool)
-        finally:
-            _closed_on_its_thread(pool)
+        _time_them(channels, loop, pool)
 
 
 class Channels(NamedTuple):
@@ -100,8 +95,8 @@ class Channels(NamedTuple):
     instead of six -- and so a reader sees them as what they are, one fixture per row.
     """
 
-    plain: BlockingChannel
-    confirming: BlockingChannel
+    plain: Channel
+    confirming: ThreadChannel
     unconfirmed: AbstractChannel
     confirmed: AbstractChannel
 
@@ -112,22 +107,19 @@ def _time_them(channels: Channels, loop: asyncio.AbstractEventLoop, pool: Thread
     unconfirmed_channel, confirmed_channel = channels.unconfirmed, channels.confirmed
     logger.info('pika, on its own synchronous face:')
     measure('unconfirmed', _purged(_pika_publish(plain), plain))
-    pika_confirmed = measure('confirmed', _purged(_pika_publish(confirming), plain))
+    pika_confirmed = measure('confirmed', _purged(_confirmed_publish(confirming), plain))
 
     logger.info('aio-pika, handed to a loop thread (what a sync producer needs):')
     aio_queued = measure('unconfirmed', _purged(_publisher(loop, unconfirmed_channel), plain))
     aio_confirmed = measure('confirmed', _purged(_publisher(loop, confirmed_channel), plain))
 
     logger.info('pika, awaited from a loop via to_thread:')
-    # each of these publishes through a connection its *own* thread opened, which is what the
-    # transport does and what pika allows: a `BlockingConnection` belongs to one thread, so
-    # sharing the main thread's from an executor would be measuring an unsupported path
     # purged here rather than through `_purged`, because this row brings back samples instead of
     # a callable to wrap — the rule is the same, an empty queue before each row starts
     plain.queue_purge(QUEUE)
-    pika_queued_bridged = report('unconfirmed', _from_a_coroutine(loop, pool, confirmed=False))
+    pika_queued_bridged = report('unconfirmed', _from_a_coroutine(loop, pool, _pika_publish(plain)))
     plain.queue_purge(QUEUE)
-    report('confirmed', _from_a_coroutine(loop, pool, confirmed=True))
+    report('confirmed', _from_a_coroutine(loop, pool, _confirmed_publish(confirming)))
 
     logger.info('')
     logger.info(
@@ -151,44 +143,34 @@ def _time_them(channels: Channels, loop: asyncio.AbstractEventLoop, pool: Thread
     )
 
 
-def _pika_channels() -> tuple[BlockingChannel, BlockingChannel]:
-    """Open a channel that confirms nothing and one that confirms everything.
+def _pika_channels() -> tuple[Connection, Channel, ThreadChannel]:
+    """Open one connection, with a channel that confirms nothing and one that confirms everything.
 
-    Both opens are guarded, because a helper that raises halfway leaves the caller nothing to
-    clean up with: whatever it had opened would be open and unreachable. Every connection it got
-    as far as making is closed, not only the first -- ``confirm_delivery`` is a round trip and
-    can fail once the second connection already exists.
+    One connection for both, because that is what the transport holds: pika's thread-safe
+    ``Connection`` takes calls from any thread, and the process keeps one for each URL. The confirming channel
+    is the transport's own wrapper, so the confirmed row waits for the answer the way a
+    ``publish`` does.
+
+    Guarded, because a helper that raises halfway leaves the caller nothing to clean up with:
+    whatever it had opened would be open and unreachable.
     """
-    opened: list[pika.BlockingConnection] = []
-    channels: list[BlockingChannel] = []
+    connection = Connection(pika.URLParameters(URL))
+    plain: Channel | None = None
     try:
-        for confirms in (False, True):
-            connection = pika.BlockingConnection(pika.URLParameters(URL))
-            opened.append(connection)
-            channel = connection.channel()
-            # recorded before the declaration, for the reason the async half records its own:
-            # `queue_declare` can raise after the broker has made the queue, and the handler
-            # deletes it through the channel it knows about
-            channels.append(channel)
-            if confirms:
-                channel.confirm_delivery()
-            else:
-                channel.queue_declare(queue=QUEUE, durable=True)
+        plain = connection.channel()
+        plain.queue_declare(queue=QUEUE, durable=True)
+        confirming = ThreadChannel(connection.channel(), DEADLINE)
     except BaseException:
         # the queue too, if this got as far as declaring it: the rule is that a run leaves the
         # broker as it found it, and a failure here would otherwise declare a durable queue that
         # nothing will ever delete -- observed, from a test of this very path
-        if channels:
+        if plain is not None:
             with suppress(BaseException):
-                channels[0].queue_delete(QUEUE)
-        # every connection this got as far as opening, not just the first: `confirm_delivery`
-        # is a round trip and can fail after the second connection exists
-        for connection in opened:
-            with suppress(BaseException):
-                connection.close()
+                plain.queue_delete(QUEUE)
+        with suppress(BaseException):
+            connection.close()
         raise
-    plain, confirming = channels
-    return plain, confirming
+    return connection, plain, confirming
 
 
 def _aio_pika_channels() -> tuple[
@@ -265,7 +247,9 @@ def _publisher(loop: asyncio.AbstractEventLoop, channel: AbstractChannel) -> Cal
     return lambda: asyncio.run_coroutine_threadsafe(publish(), loop).result(30)
 
 
-def _from_a_coroutine(loop: asyncio.AbstractEventLoop, pool: ThreadPoolExecutor, *, confirmed: bool) -> list[float]:
+def _from_a_coroutine(
+    loop: asyncio.AbstractEventLoop, pool: ThreadPoolExecutor, publish: Callable[[], None]
+) -> list[float]:
     """Time, from *inside* the loop, what a coroutine pays to publish through pika.
 
     Timed on the loop rather than from the caller, and that is the point of the shape: timing it
@@ -275,39 +259,10 @@ def _from_a_coroutine(loop: asyncio.AbstractEventLoop, pool: ThreadPoolExecutor,
     exists to stop, one level up.
 
     So a coroutine on the loop collects the samples, timing only its own ``run_in_executor`` and
-    the publish at the end of it, and brings them back for `report`.
-
-    The channel is opened by the thread the publish lands on, and kept there. That is not
-    ceremony: pika documents ``add_callback_threadsafe`` as the only operation another thread may
-    perform on a ``BlockingConnection``, so a shared connection would make this row a
-    measurement of something the driver does not support. The transport keeps one connection per
-    thread for the same reason.
-
-    ``pool`` has one worker, which is what makes the connection closable: a connection belongs
-    to its thread, so the only way to close it is to hand the close to that same thread — and
-    with an arbitrary pool there is no way to name it. One worker also makes the row measure one
-    hand-off rather than an average over however many threads the default pool grew.
+    the publish at the end of it, and brings them back for `report`. The channel is the one the
+    synchronous rows use: pika's thread-safe channel may be called from any thread, which is
+    what lets the transport keep one connection for each URL rather than one per thread.
     """
-
-    def publish() -> None:
-        opened = getattr(_bridged, 'channels', None)
-        if opened is None:
-            opened = _bridged.channels = {}
-        held = getattr(_bridged, 'connections', None)
-        if held is None:
-            held = _bridged.connections = []
-        channel = opened.get(confirmed)
-        if channel is None:
-            connection = pika.BlockingConnection(pika.URLParameters(URL))
-            # recorded before the channel is asked for, because `channel()` and
-            # `confirm_delivery` are round trips: a failure in either would otherwise leave a
-            # connection nothing knows about, and the closer works from what it knows
-            held.append(connection)
-            channel = connection.channel()
-            if confirmed:
-                channel.confirm_delivery()
-            opened[confirmed] = channel
-        _pika_publish(channel)()
 
     async def timed() -> list[float]:
         """Warm up once uncounted, then time each hand-off from the thread that makes it."""
@@ -322,32 +277,22 @@ def _from_a_coroutine(loop: asyncio.AbstractEventLoop, pool: ThreadPoolExecutor,
     return asyncio.run_coroutine_threadsafe(timed(), loop).result(300)
 
 
-def _closed_on_its_thread(pool: ThreadPoolExecutor) -> None:
-    """Close whatever pika connection the pool's worker opened, on that worker.
+def _pika_publish(channel: Channel) -> Callable[[], None]:
+    """Build the publish this package makes, persistent and mandatory, with nothing waited for.
 
-    Every bridged row runs on this one thread, so this is where its connections live and the
-    only place they can be closed from. Without it a run leaves them open until the process
-    exits, which is the same untidiness as leaving the queue behind.
+    The unconfirmed row: pika's thread-safe channel hands the frames to its I/O thread and
+    returns, so this times the hand-off and none of the broker's answer.
     """
-
-    def close() -> None:
-        # every connection this thread opened, whether or not it got a channel, and each in a
-        # `suppress` of its own: one close failing must not strand the rest
-        for connection in getattr(_bridged, 'connections', []):
-            with suppress(BaseException):
-                connection.close()
-        _bridged.channels, _bridged.connections = {}, []
-
-    pool.submit(close).result(30)
-
-
-def _pika_publish(channel: BlockingChannel) -> Callable[[], None]:
-    """Build the publish this package makes: persistent, mandatory, on the given channel."""
     properties = pika.BasicProperties(delivery_mode=PERSISTENT)
     return lambda: channel.basic_publish('', QUEUE, BODY, properties=properties, mandatory=True)
 
 
-def _purged(call: Callable[[], None], keeper: BlockingChannel) -> Callable[[], None]:
+def _confirmed_publish(channel: ThreadChannel) -> Callable[[], None]:
+    """Build the publish the transport makes, waiting for the broker's confirm before returning."""
+    return lambda: channel.publish(QUEUE, BODY)
+
+
+def _purged(call: Callable[[], None], keeper: Channel) -> Callable[[], None]:
     """Wrap ``call`` so the queue is emptied before the row it is timed in.
 
     Nothing consumes what these publish, so without this each row is measured against the
@@ -384,19 +329,16 @@ def _tear_down_aio_pika(
         _stopped(loop, runner)
 
 
-def _tear_down_pika(plain: BlockingChannel, confirming: BlockingChannel) -> None:
-    """Delete the run's queue and close both synchronous connections.
+def _tear_down_pika(connection: Connection, plain: Channel) -> None:
+    """Delete the run's queue and close the connection, which closes both channels on it.
 
-    The queue goes first because it is the only durable trace a run leaves behind, and each
-    close is in a ``finally`` of its own so that one failing does not strand the other.
+    The queue goes first because it is the only durable trace a run leaves behind, and the close
+    is in a ``finally`` so that a delete that fails does not leave the connection open.
     """
     try:
         plain.queue_delete(QUEUE)
     finally:
-        try:
-            plain.connection.close()
-        finally:
-            confirming.connection.close()
+        connection.close()
 
 
 if __name__ == '__main__':

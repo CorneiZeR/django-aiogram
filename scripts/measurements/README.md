@@ -23,14 +23,17 @@ does not — and read as a 15× difference in the *driver* when most of it was t
 row here is measured with the wait off and on, and each decision rests on the column where both
 drivers wait.
 
-**Call a driver the way its own rules allow.** The AMQP script reached pika from an executor
-thread over a connection the main thread had opened, which pika documents as unsupported: a
-`BlockingConnection` belongs to one thread and `add_callback_threadsafe` is the only thing
-another may do to it. That row was timing a path no correct implementation would take.
+**Call a driver the way its own rules allow.** The AMQP script once reached pika from an
+executor thread over a connection the main thread had opened, which pika documented as
+unsupported: a `BlockingConnection` belonged to one thread and `add_callback_threadsafe` was the
+only thing another could do to it. That row was timing a path no correct implementation would
+take. pika 1.5's thread-safe `Connection`, which the transport and the script use now, takes calls
+from any thread, so every row shares one connection the way the transport's threads share theirs.
 
 **Publish what the transport publishes, not what the driver defaults to.** `RabbitMQBroker`
 sends persistent and `mandatory`; the script sent neither, so the broker was answering without
-writing to disk. Persistence is most of the cost — the same publish is 135–173 µs without it.
+writing to disk. Persistence is about half the cost — the same confirmed publish is 195–208 µs
+without it, against 389–414 µs with it in the same paired run.
 The Kafka script had the mirror of this from the other side: it set `linger.ms` to 0 while the
 transport took librdkafka's default of 5 ms, so the figure it reported was one no `bot.send()`
 could reach — 6.4 ms against 241 µs, measured. The transport sets it to 0 now, and the test
@@ -118,15 +121,23 @@ docker run -d --rm --name kafka -p 9093:9093 \
 ## What they answered
 
 One machine, loopback, CPython 3.13.14, with RabbitMQ 4.3.5, Apache Kafka 4.3.1 and Redis
-8.10.0, and pika 1.4.4, aio-pika 10.0.1, confluent-kafka on librdkafka 2.15.0 and aiokafka
-0.14.0. Versions rather than "4", because a broker or a driver release is exactly the sort of
-thing that moves these — which is why the recipes above name them too.
+8.10.0, and aio-pika 10.0.1, confluent-kafka on librdkafka 2.15.0 and aiokafka 0.14.0. Versions
+rather than "4", because a broker or a driver release is exactly the sort of thing that moves
+these — which is why the recipes above name them too.
+
+The AMQP table was re-taken over five runs on pika 1.5.1, when the transport moved to its
+thread-safe `Connection`; every other version is the same. The Redis baseline was run alongside
+it and read 129–136 µs for a list publish, inside the range below, so the divisor stands.
 
 | AMQP | unconfirmed | confirmed |
 | --- | --- | --- |
-| `pika`, on its own synchronous face | 15 – 20 µs | 323 – 393 µs |
-| `aio-pika`, reached from a synchronous caller | 121 – 131 µs | 456 – 511 µs |
-| `pika`, reached from a coroutine | 67 – 85 µs | 404 – 406 µs |
+| `pika`, on its own synchronous face | 4.3 – 4.5 µs | 329 – 393 µs |
+| `aio-pika`, reached from a synchronous caller | 118 – 127 µs | 427 – 469 µs |
+| `pika`, reached from a coroutine | 76 – 83 µs | 366 – 393 µs |
+
+pika's unconfirmed row is a hand-off now rather than a socket write: the thread-safe channel
+gives the frames to its I/O thread and returns. It was 15–20 µs on `BlockingConnection`, which
+wrote them itself. The confirmed row, which is the one the transport makes, barely moved.
 
 | Kafka | queued locally | waited for the ack |
 | --- | --- | --- |
@@ -144,17 +155,18 @@ waits for one, which is why those rows have no unconfirmed column: a list publis
 acknowledged one.
 
 **RabbitMQ: `pika`.** Each driver has one face it has to bridge, and the two bridges do not cost
-the same: reaching a *thread* from a coroutine is 67–85 µs, reaching a *loop* from a synchronous
-caller is 121–131 µs — about half. The ratio has read 0.53 to 0.64 across six runs, its floor
-moving down on each of the last three, so "about half" is the part to read.
+the same: reaching a *thread* from a coroutine is 76–83 µs, reaching a *loop* from a synchronous
+caller is 118–127 µs — about two thirds. The ratio read 0.62 to 0.70 across five runs on pika
+1.5.1; on `BlockingConnection` it had read 0.53 to 0.64, so "cheaper" is the part to read.
 
 An earlier version of this measured the pika bridge from the caller rather than from the loop,
 which added the very hand-off the other row *is*, and the two then looked like the same number.
 
-So pika wins twice rather than once: it is free on the face this package's traffic actually
-uses — `bot.send()` from views, tasks and management commands — and it is the cheaper of the two
-on the rare one, where `asend()` reaches it from a coroutine. The confirmed column says the same
-thing more quietly: 404–406 against 456–511.
+So pika wins twice rather than once: a synchronous caller calls it directly on the face this
+package's traffic actually uses — `bot.send()` from views, tasks and management commands — and
+it is the cheaper of the two on the rare one, where `asend()` reaches it from a coroutine. The
+confirmed column says the same thing more quietly: 366–393 against 427–469, and 329–393 on the
+synchronous face.
 
 **`confluent-kafka`.** The consumer is a thread, where a synchronous driver belongs; `aiokafka`
 would need an event loop inside it. It is also 1.3 to 2.2 times faster on the face that waits,

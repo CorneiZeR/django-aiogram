@@ -297,7 +297,7 @@ class KafkaBroker(Broker):
 
         The driver is synchronous, so a coroutine reaching it pays a thread hand-off. That
         direction has not been measured for this driver; the AMQP script puts the same shape at
-        67 to 85 microseconds, which is a fraction of what waiting for this broker costs.
+        76 to 83 microseconds, which is a fraction of what waiting for this broker costs.
 
         Measured across eleven runs, awaiting `aiokafka` natively is 351 to 492 microseconds
         against 166 to 295 for this.

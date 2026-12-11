@@ -144,9 +144,10 @@ def test_installation_documents_every_extra_and_its_floor():
 def test_installation_documents_every_ceiling_an_extra_sets():
     """A cap is the number a reader trips over, so it is documented with the floor it bounds.
 
-    `pika<1.5` holds the RabbitMQ extra below the release that deprecates the connection the
-    transport is built on; a reader who installs pika 1.5 by hand should find why on the page
-    they check, not only in `pyproject.toml`.
+    No extra sets one at the moment -- the RabbitMQ extra's `pika<1.5` went when the transport
+    moved to the connection 1.5 introduced -- and this stays so the next cap cannot land
+    undocumented: a reader who installs past one by hand should find why on the page they check,
+    not only in `pyproject.toml`.
     """
     extras = PYPROJECT.split('[project.optional-dependencies]')[1].split('\n[')[0]
     capped = re.findall(r'"([\w-]+)(?:\[[\w]+\])?(>=[\d.]+,<[\d.]+)', extras)
