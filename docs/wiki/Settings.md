@@ -238,14 +238,15 @@ reports it where another transport is configured, and `E007` validates it only w
 | `RABBITMQ_URL` | **required** | `amqp://user:pass@host:5672/vhost`. No default: it carries credentials and a host, and neither is worth baking in |
 | `RABBITMQ_QUEUE` | **required** | The durable queue messages are published to and consumed from. No default, for the reason `REDIS_STREAM_KEY` has none — where messages go is not something to guess |
 | `RABBITMQ_PREFETCH` | `0` | `basic_qos` prefetch, where 0 means the broker does not limit how many unacknowledged messages a consumer may hold. Left unlimited on purpose: `MAX_IN_FLIGHT` already bounds that, and a prefetch below it would stall the consumer — it would hold its limit of unacknowledged sends and be given nothing more until one finished |
-| `RABBITMQ_TIMEOUT` | `10` | Seconds a call may sit on a *blocked* connection before it gives up. RabbitMQ blocks a publisher's connection under memory or disk pressure, and pika leaves this unset — measured — so a blocked connection would hold every synchronous call on it for ever, and `publish` runs on request threads. This wins over a `blocked_connection_timeout` written into `RABBITMQ_URL`, which it did not before 4.0: the consumer's take is capped by this number and the shutdown join is derived from it, so a URL overriding it left both describing a deadline no call carried. Every other pika parameter in the URL is still yours — `socket_timeout` included, which does not bound a take. Has to be a positive finite number, and `E047` refuses anything else by name — a `0` here used to reach pika as `10` while `W004` and the consumer's cap read it as `0` |
+| `RABBITMQ_TIMEOUT` | `10` | Seconds a call to the broker may take: opening the channel, a declaration, a `basic_get`, and the wait for a publish's confirm, which is a `TimeoutError` past it. It is also how long a call may sit on a *blocked* connection before the connection gives up. RabbitMQ blocks a publisher's connection under memory or disk pressure, and pika leaves this unset — measured — so a blocked connection would hold every synchronous call on it for ever, and `publish` runs on request threads. This wins over a `blocked_connection_timeout` written into `RABBITMQ_URL`, which it did not before 4.0: the consumer's take is capped by this number and the shutdown join is derived from it, so a URL overriding it left both describing a deadline no call carried. Every other pika parameter in the URL is still yours — `socket_timeout` included, which does not bound a take. Has to be a positive finite number, and `E047` refuses anything else by name — a `0` here used to reach pika as `10` while `W004` and the consumer's cap read it as `0` |
 
 A publish here is **confirmed and mandatory**: the broker answers before `send()` returns, and
 a message that cannot be routed raises instead of vanishing into an exchange. That matches what
 the Redis transports already do — `RPUSH` answers with the new length — and it costs what the
-guarantee costs: measured, 323–393µs against 15–20µs for the same publish with only the confirm
-taken off. Most of that is the disk rather than the round trip — the same publish without
-persistence is 135–173µs. A Redis list publish, measured the same way and on the same machine, is
+guarantee costs: measured, 329–393µs, where the same publish with only the confirm taken off
+returns in 4.3–4.5µs because nothing is waited for. About half of that is the disk rather than
+the round trip — the same publish without persistence is 195–208µs, against 389–414µs with it in
+the same paired run. A Redis list publish, measured the same way and on the same machine, is
 120–147µs.
 
 Those two are **not divided here**, and that is deliberate: they come from different scripts run
@@ -297,7 +298,7 @@ one in its partition, is delivered again. **Build idempotency on your own busine
 the delivery page recommends generally and which matters most here.
 
 **A publish waits for the broker** — 166 to 295µs for one message, across eleven runs. On the
-same footing a Redis list publish is 120–147µs and RabbitMQ's confirmed one 323–393, which puts
+same footing a Redis list publish is 120–147µs and RabbitMQ's confirmed one 329–393, which puts
 this between them; the numbers are not divided against each other, for the reason the AMQP
 section above gives. `produce()` itself answers in 0.2µs because librdkafka's own thread does the
 I/O, and returning there would be a weaker promise than `RPUSH` already makes. Automatic topic

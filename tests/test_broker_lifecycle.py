@@ -18,8 +18,9 @@ for its writer all along.
 
 Neither promises a thread — `atexit` runs on the main one at interpreter shutdown, `bot.close()`
 wherever its caller is — so each transport's `close()` already restricts what it touches from a
-thread that did not open it: pika asks the owner through `add_callback_threadsafe`, librdkafka
-flushes the process producer and closes only the calling thread's consumer.
+thread that did not open it: pika's thread-safe connection may be closed from any thread, so the
+RabbitMQ transport closes the process's one connection outright, while librdkafka flushes the
+process producer and closes only the calling thread's consumer.
 """
 
 import atexit

@@ -59,14 +59,12 @@ classifiers = [
 # store, so a bot on any transport that keeps chat state needs this driver too, and `E019`
 # says so rather than leaving the dispatcher to fail. `FSM_STORAGE: 'memory'` is the way out
 redis = ["redis>=6.2"]
-# pika rather than aio-pika, and by measurement rather than by which face it matched:
-# the two bridges do not cost the same — 121-131us for aio-pika reached from synchronous code
-# against 67-85us for pika reached from a coroutine — so the driver that needs no crossing on
-# the synchronous path is also the cheaper one where it does cross, and the synchronous path is
-# where `bot.send()` is called from. 15-20us there
-# <1.5: 1.5.0 deprecates `BlockingConnection`, which this transport is built on, for a
-# thread-safe `Connection` it has not been ported to yet (issue #180). Lift with the port
-rabbitmq = ["pika>=1.3,<1.5"]
+# pika rather than aio-pika, and by measurement rather than by which face it matched; the
+# numbers are in `scripts/measurements/README.md` and the reasoning on the RabbitMQ page.
+# >=1.5: the transport is built on the thread-safe `Connection` that release introduced, in place
+# of the `BlockingConnection` it deprecated. pika ships its own types from 1.5 on, so there is no
+# stub package for it in the dev group
+rabbitmq = ["pika>=1.5"]
 # confluent-kafka rather than aiokafka. The consumer is a thread, where a synchronous driver
 # belongs — and, measured over eleven runs with both waiting for the broker, it is also the
 # faster one: 166-295us against 351-492us, each run paired against itself. A single earlier run
@@ -131,11 +129,6 @@ dev = [
     # queryset.filter() trips no-any-return under strict. Manager methods are unaffected,
     # which is why only admin.py sees it. Lift the ceiling once upstream fixes it.
     "django-stubs[compatible-mypy]>=5.1,<6.1",
-    # typeshed's stubs for pika, which ships none of its own. Current — the version
-    # tracks the driver, so 1.4.x stubs for a 1.4.x driver — and worth having beyond the
-    # type check: they caught four real mistakes the first time they ran, including a
-    # delivery tag typed as `object` reaching a driver that wants an int
-    "types-pika-ts>=1.4",
     # the database-backed suite runs on SQLite by default and on PostgreSQL through
     # `tests/postgres_settings.py`, which is where the sequence case lives: `sqlite_sequence`
     # follows an explicit id on its own and a PostgreSQL sequence does not, so a copy that

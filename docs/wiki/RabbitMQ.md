@@ -32,30 +32,49 @@ will take raises rather than vanishing into an exchange, and the broker has answ
 call returns. What the confirm promises is that the broker has taken responsibility — for a
 persistent message on a durable queue that normally means it is on disk, but the protocol allows
 the confirm once the message has been handled, so it is not a strict fsync barrier. Most of the
-cost below is that disk work all the same: the same publish is 135 to 173 microseconds with
-persistence off.
+cost below is that disk work all the same: the same confirmed publish is 195 to 208
+microseconds with persistence off, against 389 to 414 with it in the same paired run.
+
+The confirm is waited for with `RABBITMQ_TIMEOUT` as the deadline: a broker that has not answered
+by then is a `TimeoutError`, and a channel that closes under the wait is pika's own error. In
+either case the broker may or may not hold the message, which is what any unconfirmed publish
+means.
 
 A refusal is a real nack — `basic_nack` with requeue — rather than a documented no-op, so a
 message this worker will not take goes back for another to try.
 
-## Thread affinity, which is the one rule to respect
+## A connection per URL, a channel per thread
 
-A `pika` connection belongs to **one thread**. That is not a style preference: the driver
-documents it, and reaching a connection from another thread is unsupported. So this transport
-keeps a connection per thread, and the awaiting half of the API borrows a thread rather than
-opening an async client — there is no `aio-pika` here, and `bot.aclose()` has nothing to close.
+The transport is built on pika's thread-safe `Connection` (pika 1.5 and newer), which runs the
+socket on an I/O thread of its own and takes calls from any thread. So a process holds **one**
+connection for each `RABBITMQ_URL` it talks to, and each thread that publishes or consumes opens
+a channel on the one its settings name. Two bots on two brokers are two connections, and neither
+closes the other. The awaiting half
+of the API borrows a thread rather than opening an async client — there is no `aio-pika` here,
+and `bot.aclose()` has nothing to close.
 
-The choice was measured rather than assumed. Held to the same guarantee, `pika` on its own
-synchronous face costs 15 to 20 microseconds unconfirmed and 323 to 393 confirmed; reaching it
-from a coroutine costs 67 to 85 unconfirmed. The alternative — an async driver reached from a
-synchronous caller, which is what a Django view is — costs 121 to 131. Reaching a *thread* from
-a coroutine is about half the price of reaching a *loop* from a synchronous caller, so `pika`
-wins on the face this package's traffic actually uses and on the rare one too.
+A channel per thread rather than one for the process, because a delivery tag and a publisher
+confirm both count on one channel: a thread that waits for the confirm of its own publish, on a
+channel nobody else publishes on, can match the answer to the message without guessing. A
+thread's channel is closed when the thread ends, so a pool of worker threads that comes and goes
+does not leave channels open on the connection. A settings change closes the connections, and
+with them every thread's channel; each thread opens a new one on its next call.
+
+Until 5.4 the transport sat on `BlockingConnection`, which belonged to the thread that opened it
+and needed a connection per thread. pika 1.5 deprecated it, and pika 2.0 removes it.
+
+The driver choice was measured rather than assumed. Held to the same guarantee, `pika` on its own
+synchronous face costs 329 to 393 microseconds confirmed; reaching it from a coroutine costs 76 to
+83 unconfirmed. The alternative — an async driver reached from a synchronous caller, which is what
+a Django view is — costs 118 to 127. Reaching a *thread* from a coroutine is about two thirds of
+the price of reaching a *loop* from a synchronous caller, so `pika` wins on the face this
+package's traffic actually uses and on the rare one too.
 
 ## What it costs
 
-The dearest of the four, and the persistence is most of it: the same publish is 135 to 173
-microseconds without it, against 323 to 393 with. What that buys is the broker taking
+The dearest of the four, and the persistence is about half of it: the same publish is 195 to 208
+microseconds without it, against 389 to 414 with in the same paired run, and 329 to 393 across
+the five runs the table records. What that buys is the broker taking
 responsibility for a message marked for disk before the caller is told it was accepted — see
 the guarantee above for why that is not the same as an fsync barrier. Against a Redis list
 publish on the same laptop — 120 to 147 microseconds — it is a few multiples, and both numbers
@@ -69,8 +88,9 @@ rather than the multiple.
 A container serving twenty client queues holds **one** connection here — for the queues that
 share a lane, which is those whose settings agree on everything but the queue name; two queues
 on different URLs are two connections, as they must be. The consumer opens a `basic_consume`
-per queue on the channel it already has and gives the connection its turn with
-`process_data_events`, so a queue with a backlog cannot starve a quiet one of the read. Each
+per queue on the channel it already has, and pika's worker thread files each delivery in that
+channel's inbox, where the consumer's read waits for it. A queue with a backlog cannot starve a
+quiet one of the read, because the server pushes from all of them into the same channel. Each
 message says which queue it came off, and the in-flight budget stays per queue.
 
 **Which queues is not part of the channel's identity**, and that is deliberate: a set that

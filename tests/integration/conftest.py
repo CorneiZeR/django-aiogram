@@ -202,7 +202,9 @@ def broker_channel(amqp_url):
 
     from django_aiogram.broker.rabbitmq.client import close_connections
 
-    connection = pika.BlockingConnection(pika.URLParameters(amqp_url))
+    # the thread-safe `Connection`: `BlockingConnection` is deprecated since pika 1.5, and this
+    # suite turns a `DeprecationWarning` into a failure
+    connection = pika.Connection(pika.URLParameters(amqp_url))
     channel = connection.channel()
     channel.queue_delete(queue=AMQP_QUEUE)
     close_connections()

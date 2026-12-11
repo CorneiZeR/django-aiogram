@@ -1,4 +1,4 @@
-"""RabbitMQ: ``basic_publish`` to send, ``basic_get``/``consume`` to take, a delivery tag to settle.
+"""RabbitMQ: ``basic_publish`` to send, ``basic_consume``/``basic_get`` to take, a delivery tag to settle.
 
 The third transport, and the one that needs the least of this package. An unacknowledged
 message returns to the queue when the channel drops, so there is no worker name to keep, no
@@ -6,38 +6,34 @@ in-flight list to reclaim and nothing to write down about liveness — three thi
 list needs machinery for.
 
 ``pika`` rather than ``aio-pika``, decided by measurement: a coroutine reaching a thread costs
-67 to 85 microseconds against 121 to 131 for a synchronous caller reaching a loop, so the driver
-that needs no crossing on the synchronous path — which is where ``bot.send()`` is called from —
-is also the cheaper one where it does have to cross. See
-:mod:`django_aiogram.broker.rabbitmq.client`.
+76 to 83 microseconds against 118 to 127 for a synchronous caller reaching a loop, so the driver
+a synchronous caller calls directly — and ``bot.send()`` is called from one — is also the
+cheaper one where a crossing is unavoidable. See :mod:`django_aiogram.broker.rabbitmq.client`.
 """
 
 import asyncio
 import logging
 import threading
-from collections import deque
 from collections.abc import Mapping
 from collections.abc import Sequence as Seq
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import Any, ClassVar
 
 from django_aiogram.broker.base import REQUIRED, Broker, named_queues
 from django_aiogram.broker.exceptions import WorkerDepthUnavailableError
 from django_aiogram.broker.models import Taken
 from django_aiogram.broker.rabbitmq.client import (
+    ThreadChannel,
     channel_for_thread,
     channel_generation,
     close_connections,
 )
-from django_aiogram.broker.rabbitmq.exceptions import QueueRefusedError
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    from pika.adapters.blocking_connection import BlockingChannel
 
 __all__ = ('RabbitMQBroker',)
 
 logger = logging.getLogger('django_aiogram')
+
+#: one delivery waiting in a channel's inbox: the queue it came from, pika's method frame, the body
+Delivered = tuple[str, Any, bytes]
 
 
 def _position(handle: object) -> tuple[int, int]:
@@ -61,38 +57,25 @@ def _position(handle: object) -> tuple[int, int]:
 class _PerThread(threading.local):
     """What one thread's channel holds, kept off the shared broker instance.
 
-    A `BlockingConnection` belongs to the thread that opened it, so everything registered on a
-    channel does too: the open consumer, the subscriptions and their tags, what those have
-    delivered, and which queues have been declared on it. A broker instance is shared by every
-    bot on a profile and reached from web threads as well as the consumer's, and none of this
-    means anything on a thread that did not open the channel it was recorded against.
+    Each thread has a channel of its own -- see :mod:`~django_aiogram.broker.rabbitmq.client`
+    -- so everything registered on a channel belongs to a thread too: the subscriptions and their
+    tags, and which queues have been declared on it. A broker instance is shared by every bot on
+    a profile and reached from web threads as well as the consumer's, and none of this means
+    anything on a thread that did not open the channel it was recorded against.
     """
 
     def __init__(self) -> None:
         """Start a thread with nothing open, which is what a thread starts with."""
-        #: the open consumer, the timeout it was opened with, and the channel it belongs to.
-        #: `consume` fixes its inactivity timeout when the generator is made, so a different
-        #: one needs a new generator -- and so does a different *channel*: a connection replaced
-        #: under this broker leaves a generator whose channel is dead, and advancing that is a
-        #: failure where opening a new consumer was the whole intent
-        self.consumer: Any = None
-        self.consumer_timeout: float | None = None
-        self.consumer_channel: Any = None
-        #: the queues a multiplexed consumer is subscribed to on the current channel, and the
-        #: messages those subscriptions have handed over. pika delivers through callbacks, so
-        #: the deque is where a `take` reads from after giving the connection its turn
+        #: the queues this thread's consumer is subscribed to on its current channel. What those
+        #: subscriptions deliver waits in that channel's inbox for a `take` to read
         self.subscribed: tuple[str, ...] = ()
-        #: the channel those subscriptions were registered on. Its own rather than the
-        #: generator consumer's: the two are separate paths, and reading one for the other
-        #: dropped every subscription -- and everything already delivered through it -- on the
-        #: take after the one that registered them. Measured against a real broker: the second
-        #: queue's message was delivered, cleared and never seen again
-        self.subscribed_channel: Any = None
+        #: the channel those subscriptions were registered on, so a replaced channel is noticed
+        #: and its subscriptions forgotten rather than cancelled on a channel that is gone
+        self.subscribed_channel: ThreadChannel | None = None
         #: the consumer tag each subscribed queue was registered under, so one can be cancelled
-        #: without touching the others: `channel.cancel()` cancels every consumer on the
-        #: channel, which on a set that merely lost one queue would stop reading for the rest
+        #: without touching the others: cancelling every consumer on the channel, on a set that
+        #: merely lost one queue, would stop reading for the rest
         self.tags: dict[str, str] = {}
-        self.delivered: deque[tuple[str, Any, bytes]] = deque()
         #: the queues declared on the channel this thread is using, and which generation of it
         self.declared: set[str] = set()
         self.declared_on: int | None = None
@@ -157,7 +140,7 @@ class RabbitMQBroker(Broker):
         """Name the queues a read is for: those asked for, or the one this broker addresses."""
         return named_queues(queues) or (self._queue(),)
 
-    def _declare(self, channel: 'BlockingChannel', queues: 'Seq[str]') -> None:
+    def _declare(self, channel: ThreadChannel, queues: 'Seq[str]') -> None:
         """Declare each of these queues on this channel, once per channel.
 
         Durable, so a broker restart does not lose the queue itself -- the messages in it are
@@ -168,11 +151,11 @@ class RabbitMQBroker(Broker):
         for queue in queues:
             if queue in self._mine.declared:
                 continue
-            channel.queue_declare(queue=queue, durable=True)
+            channel.raw.queue_declare(queue=queue, durable=True, timeout=channel.deadline)
             self._mine.declared.add(queue)
             self._mine.declared_on = channel_generation()
 
-    def _channel(self, queues: 'Seq[str] | None' = None) -> 'BlockingChannel':
+    def _channel(self, queues: 'Seq[str] | None' = None) -> ThreadChannel:
         """Reach this thread's channel, declaring the queues it is for on first use.
 
         The deadline comes from :meth:`call_timeout`, which is the only reader of
@@ -200,33 +183,28 @@ class RabbitMQBroker(Broker):
         """One confirmed, mandatory, persistent publish per payload.
 
         ``mandatory`` so a queue that is not there is an error rather than a message dropped
-        by the exchange, and confirms so the broker has answered before this returns. Measured
-        at 323 to 393 microseconds against 15 to 20 with only the confirm taken off —
-        the difference is the promise the rest of this package already makes, where ``RPUSH``
-        answers with a length. Most of it is the disk: without persistence, 135 to 173.
+        by the exchange, and confirms so the broker has answered before this returns -- the
+        promise the rest of this package already makes, where ``RPUSH`` answers with a length.
+        Measured at 329 to 393 microseconds. About half of it is the disk: without persistence,
+        195 to 208 against 389 to 414 in the same paired run.
+
+        The wait for each answer is bounded by ``RABBITMQ_TIMEOUT``; see
+        :meth:`~django_aiogram.broker.rabbitmq.client.ThreadChannel.publish` for what is raised
+        when it runs out or the channel closes under it.
         """
         if not payloads:
             return
-        from pika import BasicProperties, DeliveryMode  # noqa: PLC0415 - the driver is an extra
-        from pika.exceptions import NackError, UnroutableError  # noqa: PLC0415 - as above
-
         channel, queue = self._channel(), self._queue()
-        # the driver's own enum rather than the number 2: AMQP spells persistence as a
-        # delivery mode, and its stubs will not accept a bare int for it
-        properties = BasicProperties(delivery_mode=DeliveryMode.Persistent)
-        # one try around the loop, not one per payload: a refusal ends the batch either way,
-        # and the caller is told which queue refused rather than which message it stopped at
-        try:
-            for payload in payloads:
-                channel.basic_publish('', queue, payload, properties=properties, mandatory=True)
-        except (NackError, UnroutableError) as refusal:
-            raise QueueRefusedError(queue, type(refusal).__name__) from refusal
+        # one at a time, each answered before the next is sent: a refusal ends the batch with
+        # nothing after it sent, which is what the caller is told -- the queue that refused
+        for payload in payloads:
+            channel.publish(queue, payload)
 
     async def apublish(self, payloads: Seq[bytes]) -> None:
         """Make the same publishes, off the loop's thread.
 
-        The driver is synchronous, so this is where the hand-off is paid — measured at 67 to 85
-        microseconds, against the 121 to 131 the *other* driver would have charged the
+        The driver's face is synchronous, so this is where the hand-off is paid — measured at 76
+        to 83 microseconds, against the 118 to 127 the *other* driver would have charged the
         synchronous caller instead. A thread rather than a second connection library: one way of talking
         to RabbitMQ is enough.
         """
@@ -239,46 +217,24 @@ class RabbitMQBroker(Broker):
     def take(self, timeout: float, queues: 'Seq[str] | None' = None) -> Taken | None:
         """Wait up to ``timeout`` for one message, or answer ``None``.
 
-        ``consume`` with an inactivity timeout, which yields ``(None, None, None)`` when
-        nothing arrived — measured — so the consumer gets its turn back and can check whether
-        it is shutting down.
+        A ``basic_consume`` per queue, whose deliveries wait in the channel's inbox, and a wait
+        on that inbox bounded by ``timeout`` -- so the consumer gets its turn back when nothing
+        arrived and can check whether it is shutting down.
 
-        A caller that **names** its queues takes :meth:`_multiplexed` instead, whether it names
-        one or five, because ``consume`` is a generator over one queue: AMQP's way of reading
-        several is a ``basic_consume`` each and the connection's own turn, which is the same
-        channel and the same socket.
-
-        Named rather than counted, and the difference is a live path: a lane of three whose
-        other two queues are at their budget asks for one, and coming down here for it would
-        leave those two subscribed and delivering while a second consumer opened on this one.
-
-        And a lane that shrank to the queue this broker addresses says so as ``None``, which
-        would come down here with the subscriptions of the queues it *used* to serve still
-        registered: they would go on taking messages into a deque this path never reads.
-        So while anything is subscribed, the multiplexed path is the one that runs -- it is
-        what cancels what is no longer wanted.
+        One path whether the caller names one queue, five, or none: ``None`` means the queue
+        this broker addresses, and a lane can arrive at that by *shrinking*. The same path is
+        what cancels the subscriptions of the queues it used to serve, which would otherwise go
+        on delivering into an inbox nobody reads.
         """
-        if queues is not None or self._mine.subscribed:
-            return self._multiplexed(timeout, self._queues(queues))
-        self._serving = (self._queue(),)
-        channel = self._channel()
-        if self._mine.consumer is None or self._mine.consumer_timeout != timeout:
-            self._cancel(channel)
-            self._mine.consumer = channel.consume(self._queue(), inactivity_timeout=max(0.001, timeout))
-            self._mine.consumer_timeout = timeout
-            self._mine.consumer_channel = channel
-        method, _properties, body = next(self._mine.consumer)
-        if method is None or body is None:
-            return None
-        return self._issued(method, body)
+        return self._multiplexed(timeout, self._queues(queues))
 
     def take_nowait(self, queues: 'Seq[str] | None' = None) -> Taken | None:
         """Take one message if one is ready, without waiting.
 
-        ``basic_get`` rather than the consumer above, and the open consumer is cancelled
-        first: a queue being consumed hands messages to that consumer, so a `basic_get`
-        beside it would be racing the drain it is meant to be doing. Cancelling costs a
-        round trip on a path that runs at shutdown, not in the loop.
+        ``basic_get`` rather than the subscriptions, and those are cancelled first: a queue
+        being consumed hands messages to its consumer, so a `basic_get` beside it would be
+        racing the drain it is meant to be doing. Cancelling costs a round trip on a path that
+        runs at shutdown, not in the loop.
 
         Several queues are asked in turn, which is what a drain wants: the first that has
         anything answers, and nothing is left waiting behind a queue that is empty.
@@ -286,7 +242,6 @@ class RabbitMQBroker(Broker):
         asked = self._queues(queues)
         self._serving = asked
         channel = self._channel(asked)
-        self._cancel(channel)
         # what the subscriptions already handed over, before they are cancelled: a drain that
         # cancelled first would report an empty queue while this channel still held those
         # messages unacknowledged, and they would come back only when it closed
@@ -295,7 +250,7 @@ class RabbitMQBroker(Broker):
             return held
         self._unsubscribe(channel)
         for queue in asked:
-            method, _properties, body = channel.basic_get(queue, auto_ack=False)
+            method, _properties, body = channel.raw.basic_get(queue, auto_ack=False, timeout=channel.deadline)
             taken = self._issued(method, body, queue)
             if taken is not None:
                 return taken
@@ -304,44 +259,39 @@ class RabbitMQBroker(Broker):
     def _multiplexed(self, timeout: float, queues: tuple[str, ...]) -> Taken | None:
         """Read whichever of these queues has something, over the one channel.
 
-        A ``basic_consume`` per queue and then ``process_data_events``, which is how pika
-        hands a blocking connection its turn: the callbacks fill :attr:`_delivered` and this
-        takes the oldest. One socket, one turn, however many queues -- and a queue with a
-        backlog cannot starve a quiet one of the *read*, because the server pushes from all of
-        them into the same channel.
+        pika's worker thread runs the callbacks, which fill the channel's inbox, and this takes
+        the oldest. One socket however many queues -- and a queue with a backlog cannot starve a
+        quiet one of the *read*, because the server pushes from all of them into the same
+        channel.
 
         The subscriptions are kept between calls and rebuilt only when the set moves, since a
         consumer that resubscribed per take would cancel and re-register on every loop.
         """
         self._serving = queues
         channel = self._channel(queues)
-        self._cancel(channel)
         self._subscribe(channel, queues)
         held = self._buffered(channel, queues)
         if held is not None:
             return held
-        # pika's own name for "give the connection its turn": callbacks run inside it, and it
-        # returns when one has been served or the time is up
-        channel.connection.process_data_events(time_limit=max(0.001, timeout))
+        channel.wait_for_delivery(max(0.001, timeout))
         return self._buffered(channel, queues)
 
-    def _buffered(self, channel: 'BlockingChannel', queues: tuple[str, ...]) -> Taken | None:
+    def _buffered(self, channel: ThreadChannel, queues: tuple[str, ...]) -> Taken | None:
         """Hand back the oldest delivery for one of these queues, giving the rest back.
 
-        The callbacks fill one deque for every queue subscribed, and the set may have moved
+        The callbacks fill one inbox for every queue subscribed, and the set may have moved
         since: a container whose client went away calls `Delivery.serve` while a read is
         blocked, and what arrived for that queue is no longer this consumer's to deliver --
         counted under another queue's budget, it would be counted wrong. Those are nacked with
         requeue, which puts them back where a consumer that *is* serving them will find them.
 
         Order is kept for everything else: what is not handed back now stays in front of
-        whatever the next turn delivers.
+        whatever the next delivery brings.
         """
-        kept: deque[tuple[str, Any, bytes]] = deque()
-        found: tuple[str, Any, bytes] | None = None
-        while self._mine.delivered:
-            entry = self._mine.delivered.popleft()
-            queue, method, body = entry
+        kept: list[Delivered] = []
+        found: Delivered | None = None
+        for entry in channel.delivered():
+            queue, method, _body = entry
             if queue not in queues:
                 self._give_back(channel, method, queue)
                 continue
@@ -349,13 +299,13 @@ class RabbitMQBroker(Broker):
                 found = entry
             else:
                 kept.append(entry)
-        self._mine.delivered = kept
+        channel.put_back(kept)
         if found is None:
             return None
         queue, method, body = found
         return self._issued(method, body, queue)
 
-    def _give_back(self, channel: 'BlockingChannel', method: object, queue: str) -> None:
+    def _give_back(self, channel: ThreadChannel, method: object, queue: str) -> None:
         """Nack one delivery for a queue this consumer no longer serves, so somebody else can.
 
         Never counted and never settled here: it was delivered by a subscription and nothing
@@ -363,55 +313,41 @@ class RabbitMQBroker(Broker):
         flight -- only a message to put back.
         """
         try:
-            channel.basic_nack(method.delivery_tag, requeue=True)  # type: ignore[attr-defined]  # pika is an extra, see `_issued`
+            channel.raw.basic_nack(method.delivery_tag, requeue=True)  # type: ignore[attr-defined]  # pika is an extra, see `_issued`
         except Exception:
             # it goes back when this channel closes either way; saying so is the whole of what
             # can be done about a nack that did not land
             logger.exception('could not give back a delivery for a queue this consumer left', extra={'tg_key': queue})
 
-    def _subscribe(self, channel: 'BlockingChannel', queues: tuple[str, ...]) -> None:
+    def _subscribe(self, channel: ThreadChannel, queues: tuple[str, ...]) -> None:
         """Consume exactly these queues on this channel, touching only what changed.
 
-        One consumer cancelled and one registered, rather than ``channel.cancel()`` and a fresh
-        set: cancelling every consumer to add a queue stops reading for the clients that were
-        already being served, and this is the path a container takes whenever one of them
-        arrives or goes away.
+        One consumer cancelled and one registered, rather than cancelling all of them and
+        registering a fresh set: cancelling every consumer to add a queue stops reading for the
+        clients that were already being served, and this is the path a container takes whenever
+        one of them arrives or goes away.
         """
         if self._mine.subscribed == queues:
             return
         for queue in [held for held in self._mine.subscribed if held not in queues]:
             tag = self._mine.tags.pop(queue, '')
             if tag:
-                channel.basic_cancel(tag)
+                channel.raw.basic_cancel(tag, timeout=channel.deadline)
         for queue in queues:
             if queue in self._mine.tags:
                 continue
-            self._mine.tags[queue] = channel.basic_consume(queue, self._delivery_into(queue), auto_ack=False)
+            self._mine.tags[queue] = channel.subscribe(queue)
         self._mine.subscribed = queues
         self._mine.subscribed_channel = channel
 
-    def _delivery_into(self, queue: str) -> 'Callable[[object, object, object, bytes], None]':
-        """Make the callback that files a delivery under the queue it came from.
-
-        A closure over the name rather than reading ``method.routing_key``: what a message was
-        published *with* is not what it was consumed *from* once an exchange is involved, and
-        the consumer's budget is kept under the queue it is reading.
-        """
-
-        def arrived(_channel: object, method: object, _properties: object, body: bytes) -> None:
-            """File one delivery under its queue, for the take that asked for the turn."""
-            self._mine.delivered.append((queue, method, body))
-
-        return arrived
-
-    def _unsubscribe(self, channel: 'BlockingChannel') -> None:
-        """Cancel the multiplexed subscriptions, for a drain that uses ``basic_get`` instead."""
+    def _unsubscribe(self, channel: ThreadChannel) -> None:
+        """Cancel the subscriptions, for a drain that uses ``basic_get`` instead."""
         if not self._mine.subscribed:
             return
         self._mine.subscribed = ()
         self._mine.subscribed_channel = None
         for tag in self._mine.tags.values():
-            channel.basic_cancel(tag)
+            channel.raw.basic_cancel(tag, timeout=channel.deadline)
         self._mine.tags.clear()
 
     def _issued(self, method: object, body: bytes | None, queue: str = '') -> Taken | None:
@@ -433,13 +369,12 @@ class RabbitMQBroker(Broker):
             self._unsettled.add((generation, tag))
         return Taken(body, (generation, tag), queue)
 
-    def _notice_a_new_channel(self, channel: 'BlockingChannel') -> None:
+    def _notice_a_new_channel(self, channel: ThreadChannel) -> None:
         """Forget what belonged to the channel this broker was using before.
 
-        Two things belong to a channel, and both are wrong to keep once it is replaced.
-
-        The **consumer** is dropped rather than cancelled: the channel it was opened on is
-        gone, so there is nothing to cancel and asking would be the failure this avoids.
+        The **subscriptions** are dropped rather than cancelled: the channel they were registered
+        on is gone, so there is nothing to cancel and asking would be the failure this avoids.
+        What they had delivered went with that channel's inbox, and RabbitMQ has requeued it.
 
         The **unsettled handles** go too, because they are no longer this worker's work.
         RabbitMQ requeues an unacknowledged delivery when the channel that held it closes — so
@@ -447,25 +382,17 @@ class RabbitMQBroker(Broker):
         made `inflight_depth()` count deliveries this process no longer holds, growing by one
         per reconnect, and the same message taken again would be counted twice.
 
-        A connection is replaced whenever the settings behind it move or it was closed, which
-        is a live path rather than a theoretical one.
+        A channel is replaced whenever the settings behind it move or it was closed, which is a
+        live path rather than a theoretical one.
         """
-        if self._mine.consumer is not None and self._mine.consumer_channel is not channel:
-            self._mine.consumer = None
-            self._mine.consumer_timeout = None
-            self._mine.consumer_channel = None
         if self._mine.subscribed_channel is not None and self._mine.subscribed_channel is not channel:
-            # the subscriptions belonged to the channel that is gone, and so did anything it
-            # had handed over: RabbitMQ requeues an unacknowledged delivery when its channel
-            # drops, so those messages are back on their queues for whoever takes them next
             self._mine.subscribed = ()
             self._mine.subscribed_channel = None
             self._mine.tags.clear()
-            self._mine.delivered.clear()
         current = channel_generation()
         if self._mine.declared and current != self._mine.declared_on:
-            # a new channel is a new connection, and the server may have been restarted under
-            # it: what this thread declared belonged to the one that is gone
+            # a new channel may be on a new connection, and the server may have been restarted
+            # under it: what this thread declared belonged to the one that is gone
             self._mine.declared.clear()
         if self._mine.generation not in (None, current):
             # **this thread's** old handles, not every handle in the process. RabbitMQ requeues
@@ -477,22 +404,13 @@ class RabbitMQBroker(Broker):
                 self._unsettled = {held for held in self._unsettled if _position(held)[0] != self._mine.generation}
         self._mine.generation = current
 
-    def _cancel(self, channel: 'BlockingChannel') -> None:
-        """Close the open consumer, if there is one, and forget it."""
-        if self._mine.consumer is None:
-            return
-        self._mine.consumer = None
-        self._mine.consumer_timeout = None
-        self._mine.consumer_channel = None
-        channel.cancel()
-
     def ack(self, handle: object) -> None:
         """``basic_ack`` the delivery tag, on the channel that issued it or not at all."""
         channel = self._channel()
         tag = self._settleable(handle)
         if tag is None:
             return
-        channel.basic_ack(tag)
+        channel.raw.basic_ack(tag)
         with self._books:
             self._unsettled.discard(handle)
 
@@ -509,7 +427,7 @@ class RabbitMQBroker(Broker):
         tag = self._settleable(handle)
         if tag is None:
             return
-        channel.basic_nack(tag, requeue=True)
+        channel.raw.basic_nack(tag, requeue=True)
         with self._books:
             self._unsettled.discard(handle)
 
@@ -559,7 +477,8 @@ class RabbitMQBroker(Broker):
         """
         if if_empty:
             return False
-        self._channel().queue_delete(queue=self._queue())
+        channel = self._channel()
+        channel.raw.queue_delete(queue=self._queue(), timeout=channel.deadline)
         return True
 
     def reclaim(self, queues: 'Seq[str] | None' = None) -> int | None:  # noqa: ARG002 - the contract's, and there is nothing here to reclaim on any queue
@@ -579,8 +498,11 @@ class RabbitMQBroker(Broker):
         with a consumer. That is the right number for a queue depth — work waiting for
         somebody — and :meth:`inflight_depth` answers the other half.
         """
-        declared = self._channel().queue_declare(queue=self._queue(), durable=True, passive=True)
-        return int(declared.method.message_count)
+        channel = self._channel()
+        declared = channel.raw.queue_declare(queue=self._queue(), durable=True, passive=True, timeout=channel.deadline)
+        # optional in pika's own types, which every frame field is; a `Queue.DeclareOk` always
+        # carries it, so an absent one would be a broker speaking something other than AMQP 0-9-1
+        return int(declared.method.message_count or 0)
 
     def inflight_depth(self, worker: str | None = None) -> int:
         """How many this worker holds, counted here because AMQP will not say.
