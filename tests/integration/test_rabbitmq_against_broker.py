@@ -28,6 +28,9 @@ from django_aiogram.wire.serializers import JsonSerializer
 from .conftest import AMQP_QUEUE
 
 pytestmark = pytest.mark.integration
+# the driverless tests below need no broker but do need the driver, which a job without the
+# rabbitmq extra does not install
+pika = pytest.importorskip('pika')
 
 
 def payload(chat_id):
