@@ -1,6 +1,6 @@
 # Changelog
 
-## 5.4.0 - unreleased
+## 5.4.0 - 2026-12-11
 
 ### Changed
 
@@ -32,6 +32,7 @@
 
 - `types-pika-ts` left the dev group: pika ships its own types from 1.5 on, and the stubs for
   1.4 hid them from `mypy`, which found one optional field the stubs had typed as always there.
+- `ruff` 0.17.6 in the dev group.
 
 ## 5.3.0 - 2026-12-02
 
