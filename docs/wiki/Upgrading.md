@@ -17,6 +17,10 @@ One behaviour is new: `RABBITMQ_TIMEOUT` now also bounds the wait for a publish'
 broker that has not answered within it raises `TimeoutError` from `send()`. Before, only a
 *blocked* connection had a deadline. See **[RabbitMQ](RabbitMQ.md)**.
 
+And one is worth checking if a queue can build a deep backlog: with `RABBITMQ_PREFETCH` at its
+unlimited default, the consumer's process now receives the backlog into memory instead of leaving
+it in the socket's buffers. Setting a prefetch caps it; the RabbitMQ page says how high.
+
 Redis, Redis Streams and Kafka are unaffected.
 
 # From 5.2 to 5.3

@@ -32,9 +32,6 @@ __all__ = ('RabbitMQBroker',)
 
 logger = logging.getLogger('django_aiogram')
 
-#: one delivery waiting in a channel's inbox: the queue it came from, pika's method frame, the body
-Delivered = tuple[str, Any, bytes]
-
 
 def _position(handle: object) -> tuple[int, int]:
     """Read the channel generation and delivery tag out of an opaque handle.
@@ -151,7 +148,7 @@ class RabbitMQBroker(Broker):
         for queue in queues:
             if queue in self._mine.declared:
                 continue
-            channel.raw.queue_declare(queue=queue, durable=True, timeout=channel.deadline)
+            channel.call(channel.raw.queue_declare, queue=queue, durable=True)
             self._mine.declared.add(queue)
             self._mine.declared_on = channel_generation()
 
@@ -249,8 +246,13 @@ class RabbitMQBroker(Broker):
         if held is not None:
             return held
         self._unsubscribe(channel)
+        # and once more after the cancel: a delivery the broker sent before it took the cancel can
+        # still be on its way to the inbox, and a `basic_get` past it would answer empty
+        held = self._buffered(channel, asked)
+        if held is not None:
+            return held
         for queue in asked:
-            method, _properties, body = channel.raw.basic_get(queue, auto_ack=False, timeout=channel.deadline)
+            method, _properties, body = channel.call(channel.raw.basic_get, queue, auto_ack=False)
             taken = self._issued(method, body, queue)
             if taken is not None:
                 return taken
@@ -288,18 +290,9 @@ class RabbitMQBroker(Broker):
         Order is kept for everything else: what is not handed back now stays in front of
         whatever the next delivery brings.
         """
-        kept: list[Delivered] = []
-        found: Delivered | None = None
-        for entry in channel.delivered():
-            queue, method, _body = entry
-            if queue not in queues:
-                self._give_back(channel, method, queue)
-                continue
-            if found is None:
-                found = entry
-            else:
-                kept.append(entry)
-        channel.put_back(kept)
+        found, skipped = channel.first_for(queues)
+        for queue, method, _body in skipped:
+            self._give_back(channel, method, queue)
         if found is None:
             return None
         queue, method, body = found
@@ -332,7 +325,7 @@ class RabbitMQBroker(Broker):
         for queue in [held for held in self._mine.subscribed if held not in queues]:
             tag = self._mine.tags.pop(queue, '')
             if tag:
-                channel.raw.basic_cancel(tag, timeout=channel.deadline)
+                channel.call(channel.raw.basic_cancel, tag)
         for queue in queues:
             if queue in self._mine.tags:
                 continue
@@ -344,10 +337,12 @@ class RabbitMQBroker(Broker):
         """Cancel the subscriptions, for a drain that uses ``basic_get`` instead."""
         if not self._mine.subscribed:
             return
+        # cancelled first and forgotten after: a cancel that runs out of time retires the channel,
+        # and the subscriptions still naming it are what tells the next call to start afresh
+        for tag in self._mine.tags.values():
+            channel.call(channel.raw.basic_cancel, tag)
         self._mine.subscribed = ()
         self._mine.subscribed_channel = None
-        for tag in self._mine.tags.values():
-            channel.raw.basic_cancel(tag, timeout=channel.deadline)
         self._mine.tags.clear()
 
     def _issued(self, method: object, body: bytes | None, queue: str = '') -> Taken | None:
@@ -478,7 +473,7 @@ class RabbitMQBroker(Broker):
         if if_empty:
             return False
         channel = self._channel()
-        channel.raw.queue_delete(queue=self._queue(), timeout=channel.deadline)
+        channel.call(channel.raw.queue_delete, queue=self._queue())
         return True
 
     def reclaim(self, queues: 'Seq[str] | None' = None) -> int | None:  # noqa: ARG002 - the contract's, and there is nothing here to reclaim on any queue
@@ -499,7 +494,7 @@ class RabbitMQBroker(Broker):
         somebody — and :meth:`inflight_depth` answers the other half.
         """
         channel = self._channel()
-        declared = channel.raw.queue_declare(queue=self._queue(), durable=True, passive=True, timeout=channel.deadline)
+        declared = channel.call(channel.raw.queue_declare, queue=self._queue(), durable=True, passive=True)
         # optional in pika's own types, which every frame field is; a `Queue.DeclareOk` always
         # carries it, so an absent one would be a broker speaking something other than AMQP 0-9-1
         return int(declared.method.message_count or 0)

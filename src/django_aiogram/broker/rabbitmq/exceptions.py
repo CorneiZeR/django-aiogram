@@ -12,7 +12,7 @@ class QueueRefusedError(BrokerError):
     cannot be routed comes back as an error rather than disappearing. That is a deliberate
     cost: measured, the confirmed, mandatory, persistent publish this transport makes takes
     329 to 393 microseconds, where the same publish with only the confirm off returns in 4.3 to
-    4.5 because nothing is waited for.
+    4.5 because it does not wait for the broker's answer.
 
     It is what keeps the promise the package already makes everywhere else. ``RPUSH`` answers
     with the new list length, so a Redis publish is acknowledged by the server before

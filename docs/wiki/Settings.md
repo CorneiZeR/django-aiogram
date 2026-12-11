@@ -244,7 +244,7 @@ A publish here is **confirmed and mandatory**: the broker answers before `send()
 a message that cannot be routed raises instead of vanishing into an exchange. That matches what
 the Redis transports already do — `RPUSH` answers with the new length — and it costs what the
 guarantee costs: measured, 329–393µs, where the same publish with only the confirm taken off
-returns in 4.3–4.5µs because nothing is waited for. About half of that is the disk rather than
+returns in 4.3–4.5µs because it does not wait for the broker's answer. About half of that is the disk rather than
 the round trip — the same publish without persistence is 195–208µs, against 389–414µs with it in
 the same paired run. A Redis list publish, measured the same way and on the same machine, is
 120–147µs.

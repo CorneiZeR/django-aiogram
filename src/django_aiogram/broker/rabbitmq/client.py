@@ -10,7 +10,8 @@ command.
 pika 1.5 deprecated ``BlockingConnection``, which belonged to the thread that opened it and so
 needed one connection per worker thread. Its replacement runs the socket on an I/O thread of its
 own and takes calls from any thread, so the process holds **one** connection for each URL it
-talks to, and every thread opens a channel on the one its settings name.
+talks to -- for each URL and ``RABBITMQ_TIMEOUT``, strictly, since the deadline is a connection
+parameter -- and every thread opens a channel on the one its settings name.
 
 One for each URL rather than one in all: two bots on different brokers in one process are two
 connections, as they must be, and a thread that asked for the second must not close the first
@@ -28,7 +29,7 @@ import time
 import weakref
 from collections import deque
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from django.core.exceptions import ImproperlyConfigured
 from django.core.signals import setting_changed
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     from pika.adapters.thread_safe_connection import Channel, Connection
     from pika.frame import Method
 
-__all__ = ('ThreadChannel', 'channel_for_thread', 'channel_generation', 'close_connections')
+__all__ = ('Delivered', 'ThreadChannel', 'channel_for_thread', 'channel_generation', 'close_connections')
 
 #: the calling thread's channel, and the identity it was built for
 _local = threading.local()
@@ -61,6 +62,9 @@ _generation = threading.local()
 
 #: the process's connections, one for each URL and deadline, read and written under `_lock`
 _connections: dict[tuple[str, float], 'Connection'] = {}
+#: how many times `close_connections` has cleared them, so an open that straddled a clearing
+#: can tell. A list so the functions below can move it without a `global`
+_cleared = [0]
 _lock = threading.Lock()
 
 #: how often a wait looks at whether the channel is still there to answer it. The answer
@@ -72,10 +76,11 @@ _LIVENESS_POLL = 0.05
 #: ``BlockingConnection`` raised for them, because `QueueRefusedError.reason` has carried those
 #: names since 4.0 and a caller deciding whether to retry matches on them
 _ACK, _NACK, _RETURNED = 'ack', 'NackError', 'UnroutableError'
-#: a publish whose caller stopped waiting -- out of time, or its channel closed -- and whose answer
-#: may still come. Kept rather than dropped, because a late ``Basic.Return`` belongs to the oldest
-#: publish the broker has not answered, and that may be this one rather than the next caller's
-_ABANDONED = 'abandoned'
+
+#: one delivery waiting in a channel's inbox: the queue it came from, pika's method frame, the body
+Delivered = tuple[str, Any, bytes]
+
+_R = TypeVar('_R')
 
 
 class ThreadChannel:
@@ -85,13 +90,22 @@ class ThreadChannel:
     worker thread of its own, so a caller that wants the answer *before it returns* has to wait
     for it. This is that wait, and the bookkeeping that lets it name which publish an answer is
     for: ``on_publish`` gives the tag the broker will confirm, and a ``Basic.Return`` comes ahead
-    of the ``Basic.Ack`` for the same message, so it belongs to the oldest publish still waiting.
+    of the ``Basic.Ack`` for the same message.
+
+    **A call that runs out of time retires the channel.** A timeout ends the caller's wait, not
+    the broker's work: a confirm, a ``GetOk``, a ``ConsumeOk`` or a ``CancelOk`` can still arrive,
+    and on a channel that goes on being used it would be read as the answer to something else --
+    a return matched to the next publish, a delivery nobody holds a handle for, a consumer
+    registered twice. A retired channel reads as closed, so the thread's next call opens a new
+    one, and closing this one requeues whatever it delivered and nobody settled. That also keeps
+    at most one publish waiting on a channel at a time, which is what makes a return unambiguous.
     """
 
     def __init__(self, channel: 'Channel', deadline: float) -> None:
         """Turn on returns and confirms, which make every publish on this channel answerable."""
         self.raw = channel
         self.deadline = deadline
+        self._retired = False
         self._answers = threading.Condition()
         #: tag -> what the broker said, or ``None`` while it has said nothing yet
         self._pending: dict[int, str | None] = {}
@@ -99,17 +113,34 @@ class ThreadChannel:
         self._returned: set[int] = set()
         #: what subscriptions delivered and nobody has taken yet: ``(queue, method, body)``.
         #: Filled on pika's worker thread, read by the thread that owns this channel
-        self._inbox: deque[tuple[str, Any, bytes]] = deque()
+        self._inbox: deque[Delivered] = deque()
         self._arrived = threading.Condition()
         # the return listener first: a publish made between the two registrations could be
         # returned with nobody listening, and its ack would then read as a success
         channel.add_on_return_callback(self._on_return)
-        channel.confirm_delivery(self._on_confirm, timeout=deadline)
+        self.call(channel.confirm_delivery, self._on_confirm)
 
     @property
     def is_open(self) -> bool:
-        """Whether the channel is still there to publish on and take from."""
-        return bool(self.raw.is_open)
+        """Whether the channel is still there to publish on and take from, and still trusted."""
+        return not self._retired and bool(self.raw.is_open)
+
+    def retire(self) -> None:
+        """Stop using this channel and close it, without waiting for the close here.
+
+        Closed on a thread of its own: the broker has just failed to answer within the deadline,
+        and a close is one more round trip to it.
+        """
+        self._retired = True
+        _close_elsewhere(self)
+
+    def call(self, method: 'Callable[..., _R]', *args: Any, **kwargs: Any) -> '_R':
+        """Make a blocking channel call bounded by the deadline, retiring the channel on a timeout."""
+        try:
+            return method(*args, timeout=self.deadline, **kwargs)
+        except TimeoutError:
+            self.retire()
+            raise
 
     # ------------------------------------------------------------------ publishing
 
@@ -147,15 +178,14 @@ class ThreadChannel:
         until = time.monotonic() + self.deadline
         with self._answers:
             while not handed or self._pending.get(handed[0]) is None:
-                if not self.raw.is_open:
-                    self._abandon(handed)
+                if not self.is_open:
                     from pika.exceptions import ChannelWrongStateError  # noqa: PLC0415 - the driver is an extra
 
                     msg = 'the channel closed before the broker answered the publish'
                     raise ChannelWrongStateError(msg)
                 left = until - time.monotonic()
                 if left <= 0:
-                    self._abandon(handed)
+                    self.retire()
                     msg = f'RabbitMQ did not answer a publish to {queue!r} within {self.deadline} seconds'
                     raise TimeoutError(msg)
                 self._answers.wait(min(left, _LIVENESS_POLL))
@@ -163,23 +193,14 @@ class ThreadChannel:
         if answer != _ACK:
             raise QueueRefusedError(queue, str(answer))
 
-    def _abandon(self, handed: list[int]) -> None:
-        """Stop waiting for a publish nobody will read the answer to. Called under `_answers`.
-
-        Marked rather than dropped, and dropped when its answer comes: until then a
-        ``Basic.Return`` for it would otherwise be matched to the next publish still waiting,
-        and that caller would be told its message was unroutable when it was not.
-        """
-        for tag in handed:
-            if tag in self._pending:
-                self._pending[tag] = _ABANDONED
-
     def _on_return(self, *_returned: object) -> None:
-        """Mark the oldest publish the broker has not answered as returned, ahead of its ack."""
+        """Mark the publish the broker has not answered as returned, ahead of its ack.
+
+        The oldest of them, though there is one at most: the owning thread waits for each answer
+        before it publishes again, and a wait that ran out retired the channel.
+        """
         with self._answers:
-            unanswered = [
-                tag for tag, said in self._pending.items() if said in (None, _ABANDONED) and tag not in self._returned
-            ]
+            unanswered = [tag for tag, said in self._pending.items() if said is None and tag not in self._returned]
             if unanswered:
                 self._returned.add(min(unanswered))
 
@@ -193,13 +214,7 @@ class ThreadChannel:
         with self._answers:
             covered = [tag for tag in self._pending if tag <= last] if method.multiple else [last]
             for tag in covered:
-                said = self._pending.get(tag, _ACK)
-                if said == _ABANDONED:
-                    # answered at last, with nobody left to tell
-                    del self._pending[tag]
-                    self._returned.discard(tag)
-                    continue
-                if said is not None:
+                if self._pending.get(tag, _ACK) is not None:
                     continue  # nobody is waiting on it, or it was answered already
                 if nacked:
                     self._pending[tag] = _NACK
@@ -214,7 +229,7 @@ class ThreadChannel:
 
     def subscribe(self, queue: str) -> str:
         """Consume this queue into the inbox, filed under its name; answer the consumer tag."""
-        return self.raw.basic_consume(queue, self._delivery_into(queue), auto_ack=False, timeout=self.deadline)
+        return self.call(self.raw.basic_consume, queue, self._delivery_into(queue), auto_ack=False)
 
     def _delivery_into(self, queue: str) -> 'Callable[[object, object, object, bytes], None]':
         """Make the callback that files a delivery under the queue it came from.
@@ -239,23 +254,32 @@ class ThreadChannel:
         """Return once the inbox holds something, the channel closed or ``timeout`` ran out."""
         until = time.monotonic() + timeout
         with self._arrived:
-            while not self._inbox and self.raw.is_open:
+            while not self._inbox and self.is_open:
                 left = until - time.monotonic()
                 if left <= 0:
                     return
                 self._arrived.wait(min(left, _LIVENESS_POLL))
 
-    def delivered(self) -> list[tuple[str, Any, bytes]]:
-        """Everything delivered and not yet taken, oldest first, leaving the inbox empty."""
-        with self._arrived:
-            held = list(self._inbox)
-            self._inbox.clear()
-        return held
+    def first_for(self, queues: tuple[str, ...]) -> tuple['Delivered | None', list['Delivered']]:
+        """Take the oldest delivery for one of these queues, and the ones before it for others.
 
-    def put_back(self, entries: list[tuple[str, Any, bytes]]) -> None:
-        """Return untaken deliveries to the front of the inbox, in the order they came."""
+        Popped from the front until one is found, so a take costs what it skips rather than the
+        whole inbox: a backlog of thousands buffered under the unlimited default prefetch is
+        drained in a pass, where reading it all and putting the rest back made draining it
+        quadratic. What was skipped belongs to queues the caller no longer serves, and is handed
+        back for it to give back to the broker. Nothing comes from a channel that is no longer
+        open: RabbitMQ has requeued what it held, so a copy handed out here would be a duplicate.
+        """
+        skipped: list[Delivered] = []
         with self._arrived:
-            self._inbox.extendleft(reversed(entries))
+            if not self.is_open:
+                return None, skipped
+            while self._inbox:
+                entry = self._inbox.popleft()
+                if entry[0] in queues:
+                    return entry, skipped
+                skipped.append(entry)
+        return None, skipped
 
     def close(self) -> None:
         """Close the channel, which requeues whatever it delivered and nobody settled."""
@@ -280,11 +304,12 @@ class _Slot:
 
 
 def _close_elsewhere(channel: ThreadChannel) -> None:
-    """Close a channel whose thread is gone, on a thread of its own.
+    """Close a channel on a thread of its own: one whose thread is gone, or one being retired.
 
     A finalizer runs wherever the collector happens to run, pika's I/O thread included, and a
     blocking channel call made *there* waits for the very thread it is blocking. A short-lived
-    daemon thread is somewhere that wait is allowed.
+    daemon thread is somewhere that wait is allowed -- and a retired channel's caller, which has
+    just waited out the deadline once, is not made to wait for the close as well.
     """
     # a finalizer also runs at exit, where the interpreter refuses new threads; the broker requeues
     # what a channel held once the process's socket goes, which is the outcome the close was for
@@ -316,14 +341,21 @@ def channel_for_thread(url: str, prefetch: int, blocked_timeout: float) -> Threa
     # the one being replaced is closed here: the connection outlives it, so a thread whose
     # settings moved a few times would otherwise hold a channel per move
     _drop_this_threads_channel()
-    raw = _connection_for(url, blocked_timeout).channel(timeout=blocked_timeout)
+    connection = _connection_for(url, blocked_timeout)
+    try:
+        raw = connection.channel(timeout=blocked_timeout)
+    except TimeoutError:
+        # the broker may still open it, and nothing would ever be handed the channel to close:
+        # a connection that leaks one per retry is replaced instead, which closes them all
+        _retire_connection((url, blocked_timeout), connection)
+        raise
     try:
         channel = ThreadChannel(raw, blocked_timeout)
         # always, including zero. Skipping the call is not the same as asking for no limit: a
         # server with `default_consumer_prefetch` configured applies it to a consumer that
         # never sent QoS, so a package documenting 0 as unlimited has to say 0 out loud.
         # Measured, `basic_qos(prefetch_count=0)` is accepted
-        raw.basic_qos(prefetch_count=prefetch, timeout=blocked_timeout)
+        channel.call(raw.basic_qos, prefetch_count=prefetch)
     except BaseException:
         # nothing has recorded this channel yet, so nothing else can ever close it
         with suppress(Exception):
@@ -351,6 +383,9 @@ def _connection_for(url: str, blocked_timeout: float) -> 'Connection':
         current = _connections.get(identity)
         if current is not None and current.is_open:
             return current
+        # which clearing of the cache this open belongs to: one that `close_connections` ran
+        # through while the handshake was under way must not put the connection back after it
+        cleared = _cleared[0]
     # opened outside the lock: a connect waits up to the deadline, and holding the lock through it
     # would queue every other thread behind it: with the broker down, the tenth of ten threads
     # publishing would wait ten deadlines rather than one
@@ -368,20 +403,39 @@ def _connection_for(url: str, blocked_timeout: float) -> 'Connection':
     # could sit for a minute. Everything else in the URL is still the project's
     parameters.blocked_connection_timeout = blocked_timeout
     opened = Connection(parameters, timeout=blocked_timeout)
-    kept: Connection
+    kept: Connection | None
     stale: Connection | None
     with _lock:
-        raced = _connections.get(identity)
-        if raced is not None and raced.is_open:
-            # another thread got there first; one connection per URL is the point, so this one goes
-            kept, stale = raced, opened
+        if _cleared[0] != cleared:
+            # the settings this was opened for were let go of while it opened: closing it and
+            # refusing is what `close_connections` would have done had it been in the cache
+            kept, stale = None, opened
         else:
-            kept, stale = opened, raced
-            _connections[identity] = opened
+            raced = _connections.get(identity)
+            if raced is not None and raced.is_open:
+                # another thread got there first; one connection per URL is the point
+                kept, stale = raced, opened
+            else:
+                kept, stale = opened, raced
+                _connections[identity] = opened
     if stale is not None:
         with suppress(Exception):
             stale.close(timeout=blocked_timeout)
+    if kept is None:
+        from pika.exceptions import ConnectionWrongStateError  # noqa: PLC0415 - the driver is an extra
+
+        msg = 'the connection was closed by a settings change while it opened'
+        raise ConnectionWrongStateError(msg)
     return kept
+
+
+def _retire_connection(identity: tuple[str, float], connection: 'Connection') -> None:
+    """Take this connection out of the cache, if it is still the one there, and close it."""
+    with _lock:
+        if _connections.get(identity) is connection:
+            del _connections[identity]
+    with suppress(Exception):
+        connection.close(timeout=identity[1])
 
 
 def _drop_this_threads_channel() -> None:
@@ -422,6 +476,7 @@ def close_connections(**_kwargs: object) -> None:
     with _lock:
         closing = list(_connections.values())
         _connections.clear()
+        _cleared[0] += 1
     for connection in closing:
         with suppress(Exception):
             connection.close()

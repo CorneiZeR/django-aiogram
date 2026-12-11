@@ -35,6 +35,10 @@ class _Channel:
         self.raw = self
         self.deadline = 10
 
+    def call(self, method, *args, **kwargs):
+        """Make the call the way the real channel does, with its deadline."""
+        return method(*args, timeout=self.deadline, **kwargs)
+
     def queue_declare(self, queue, *, durable=False, timeout=None):
         """Record the declaration the broker makes on first use of this channel."""
         self.declared.append((queue, durable))

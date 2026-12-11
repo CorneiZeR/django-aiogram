@@ -16,9 +16,13 @@
   confirms to a worker thread, so the transport waits for its own answer, and a broker that has
   not answered within the deadline raises `TimeoutError` from `send()`. Opening a channel, a
   declaration and a `basic_get` take the same deadline. Before, only a blocked connection had one.
+  A call that runs out of time retires the thread's channel, since a late answer on a channel
+  still in use would be read as the answer to something else; the next call opens a new one.
 - The consumer reads one or several queues the same way: a `basic_consume` per queue, whose
   deliveries wait in the channel's inbox for the read. pika 1.5's connection has no
-  `process_data_events` or `consume` generator to give the turn to.
+  `process_data_events` or `consume` generator to give the turn to. Its I/O thread reads the
+  socket between takes as well, so with the unlimited default `RABBITMQ_PREFETCH` a backlog is
+  now held in the worker's memory rather than in socket buffers; a prefetch caps it.
 - The AMQP measurements are re-taken on pika 1.5.1: the confirmed publish the transport makes
   is 329–393 µs (it was 323–393 on `BlockingConnection`), and reaching pika from a coroutine is
   about two thirds of what reaching aio-pika from a synchronous caller costs, where it was about

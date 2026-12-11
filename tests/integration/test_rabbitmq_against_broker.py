@@ -404,6 +404,95 @@ def test_a_second_url_does_not_close_the_first(broker, amqp_url):
         worker.shutdown(wait=True)
 
 
+def test_a_channel_open_that_runs_out_of_time_replaces_the_connection(broker, amqp_url, monkeypatch):
+    """The broker may open the channel after the wait ended, and nobody could ever close it.
+
+    The open schedules the channel before it waits for `OpenOk`, so a timeout leaves one the
+    broker may still open -- with no object anywhere to close it by. A connection collecting one
+    per retry is replaced instead, which closes whatever it holds.
+    """
+    from pika.adapters.thread_safe_connection import Connection
+
+    from django_aiogram.broker.rabbitmq import client
+
+    with override_settings(TELEGRAM_BOT_DEFAULTS=settings_for(amqp_url)):
+        broker.publish([payload(1)])  # the connection exists before the open that times out
+        connection = connection_for(amqp_url)
+        # this thread's channel only, so the next publish opens a channel on the same connection
+        client._drop_this_threads_channel()
+
+        def late(self, timeout=None):
+            raise TimeoutError
+
+        monkeypatch.setattr(Connection, 'channel', late)
+        with pytest.raises(TimeoutError):
+            broker.publish([payload(2)])
+
+        assert (amqp_url, 10.0) not in client._connections, 'the connection that timed out is still cached'
+        assert not connection.is_open, 'the connection that may hold an orphaned channel was left open'
+
+
+def test_a_connection_opened_across_a_settings_change_is_not_kept(broker, amqp_url, monkeypatch):
+    """`close_connections` that runs while a connection is opening must not be undone by it.
+
+    The handshake runs outside the lock, so a settings change can clear the cache in the middle
+    of it. Put back afterwards, the connection would outlive the settings that asked for it, open
+    to a URL nobody uses any more.
+    """
+    from pika.adapters import thread_safe_connection
+
+    from django_aiogram.broker.rabbitmq import client
+
+    opened: list[object] = []
+
+    class Straddling(thread_safe_connection.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            opened.append(self)
+            client.close_connections()  # what a settings change does while the handshake runs
+
+    monkeypatch.setattr(thread_safe_connection, 'Connection', Straddling)
+
+    with override_settings(TELEGRAM_BOT_DEFAULTS=settings_for(amqp_url)):
+        from pika.exceptions import ConnectionWrongStateError
+
+        with pytest.raises(ConnectionWrongStateError):
+            broker.publish([payload(1)])
+
+        assert opened, 'no connection was opened, so this proves nothing'
+        assert not client._connections, f'the straddling connection was cached: {client._connections}'
+        assert not opened[0].is_open, 'the straddling connection was left open'
+
+
+def test_a_cancel_that_runs_out_of_time_leaves_nothing_stale(broker, amqp_url, monkeypatch):
+    """A drain's cancel that times out retires the channel, and the next read starts afresh.
+
+    Forgetting the subscriptions *before* the cancel, as a first version did, left their tags
+    recorded against nothing: the next read on a new channel found its queue already "subscribed"
+    and never registered a consumer, so it waited out every take with a message on the queue.
+    """
+    from pika.adapters.thread_safe_connection import Channel
+
+    with override_settings(TELEGRAM_BOT_DEFAULTS=settings_for(amqp_url)):
+        assert broker.take(0.2) is None  # subscribes to the queue
+
+        original = Channel.basic_cancel
+
+        def late(self, *args, **kwargs):
+            raise TimeoutError
+
+        monkeypatch.setattr(Channel, 'basic_cancel', late)
+        with pytest.raises(TimeoutError):
+            broker.take_nowait()
+        monkeypatch.setattr(Channel, 'basic_cancel', original)
+
+        broker.publish([payload(3)])
+        taken = broker.take(2.0)
+
+        assert taken is not None, 'the read after a timed-out cancel never subscribed again'
+        assert taken.payload == payload(3)
+
+
 def test_a_handle_from_another_broker_is_refused(broker, amqp_url):
     """A delivery tag is an integer this channel assigned, so anything else came from elsewhere.
 
@@ -772,6 +861,10 @@ class _Unanswering:
         self.is_open = True
         self.confirm = None
 
+    def close(self, timeout=None):
+        """Close, which is what retiring the channel asks of it."""
+        self.is_open = False
+
     def add_on_return_callback(self, callback):
         """Accept the return listener and never call it."""
 
@@ -807,7 +900,9 @@ def test_a_publish_nobody_answers_gives_up_at_the_deadline():
         channel.publish('q', b'x')
 
     assert time.monotonic() - started < 2, 'the wait ran far past its deadline'
-    assert channel._pending == {1: 'abandoned'}, f'the abandoned publish is not marked: {channel._pending}'
+    # retired, because the answer may still come: on a channel that went on being used, a late
+    # return would be matched to the next publish and a late ack to nothing
+    assert not channel.is_open, 'a channel whose publish went unanswered is still in use'
 
 
 def test_a_channel_closing_under_the_wait_ends_it():
@@ -845,22 +940,45 @@ def test_an_ack_for_several_tags_answers_every_one_of_them():
     assert channel._pending == {1: 'UnroutableError', 2: 'ack', 3: 'ack', 4: 'NackError'}, channel._pending
 
 
-def test_a_late_return_for_an_abandoned_publish_is_not_the_next_ones():
-    """A publish that gave up can still be returned, and the return must not land on the next one.
+def test_any_call_that_runs_out_of_time_retires_the_channel():
+    """A `GetOk`, `ConsumeOk` or `CancelOk` can arrive after its caller stopped waiting.
 
-    The broker answers in order, so a `Basic.Return` belongs to the oldest publish it has not
-    answered yet. A caller that stopped waiting is still that publish as far as the broker is
-    concerned, so it keeps its place until its own ack comes -- and the caller after it, whose
-    message was routed, is told so.
+    On a channel that went on being used, a late `GetOk` is a delivery nobody holds a handle for
+    and a late `ConsumeOk` a second consumer on the queue. So the timeout retires the channel, and
+    the thread's next call opens one whose answers are its own.
     """
     from django_aiogram.broker.rabbitmq.client import ThreadChannel
 
     channel = ThreadChannel(_Unanswering(), deadline=1)
-    channel._pending = {1: 'abandoned', 2: None}
 
-    channel._on_return()
-    channel._on_confirm(_ack(1))
-    channel._on_confirm(_ack(2))
+    def late(*_args, **_kwargs):
+        raise TimeoutError
 
-    assert channel._pending == {2: 'ack'}, channel._pending
-    assert channel._returned == set(), channel._returned
+    with pytest.raises(TimeoutError):
+        channel.call(late, 'q')
+
+    assert not channel.is_open, 'a channel whose call went unanswered is still in use'
+
+
+def test_a_take_hands_out_the_oldest_delivery_and_gives_back_the_rest_it_passed():
+    """One pass from the front: the first delivery for a served queue, and the others it skipped.
+
+    What is behind the one taken stays where it was, in order, so a backlog is drained in a
+    pass rather than read and put back on every take. And nothing comes from a closed channel:
+    RabbitMQ has requeued what it held, so handing out the copy here would deliver it twice.
+    """
+    from django_aiogram.broker.rabbitmq.client import ThreadChannel
+
+    raw = _Unanswering()
+    channel = ThreadChannel(raw, deadline=1)
+    for entry in [('gone', 1, b'a'), ('q', 2, b'b'), ('q', 3, b'c'), ('gone', 4, b'd')]:
+        channel._delivery_into(entry[0])(None, entry[1], None, entry[2])
+
+    found, skipped = channel.first_for(('q',))
+
+    assert found == ('q', 2, b'b'), found
+    assert skipped == [('gone', 1, b'a')], skipped
+    assert list(channel._inbox) == [('q', 3, b'c'), ('gone', 4, b'd')], 'the rest moved'
+
+    raw.is_open = False
+    assert channel.first_for(('q',)) == (None, []), 'a closed channel handed out its requeued copy'

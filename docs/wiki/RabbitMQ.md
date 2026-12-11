@@ -40,6 +40,11 @@ by then is a `TimeoutError`, and a channel that closes under the wait is pika's 
 either case the broker may or may not hold the message, which is what any unconfirmed publish
 means.
 
+**A call that runs out of time retires the thread's channel.** The timeout ends the wait, not the
+broker's work, and an answer that arrives later — a confirm, a delivery from `basic_get`, a
+consumer registered — would be read on a channel still in use as the answer to something else. So
+the next call opens a new channel, and RabbitMQ requeues what the retired one held.
+
 A refusal is a real nack — `basic_nack` with requeue — rather than a documented no-op, so a
 message this worker will not take goes back for another to try.
 
@@ -118,6 +123,13 @@ now this transport's.
 - `RABBITMQ_PREFETCH` and `MAX_IN_FLIGHT` bound the same thing from two ends: the broker's
   window on unacknowledged deliveries, and this consumer's on outstanding sends. Setting only
   the second leaves the broker willing to hand over more than the worker will hold.
+- **With the unlimited default, a backlog is held in the worker's memory.** pika's I/O thread
+  reads the socket whether or not the consumer is taking, so a queue of a hundred thousand
+  messages arrives in the channel's inbox as fast as the broker sends it — where, before 5.4, the
+  socket's buffers filled and the broker waited. Nothing is lost by it, since every one of them
+  is unacknowledged and goes back to the queue if the worker dies, but it is memory. A deployment
+  that expects deep backlogs sets `RABBITMQ_PREFETCH` to cap it: high enough to cover
+  `MAX_IN_FLIGHT` and the messages held for bots at their budget, or the consumer stalls.
 - `bot.inflight_depth()` answers from **this process's memory**. The broker does track
   unacknowledged deliveries — per *channel*, and a client sees its own — but asking about another
   channel's means the management HTTP API, which is a second way of talking to the broker for a
