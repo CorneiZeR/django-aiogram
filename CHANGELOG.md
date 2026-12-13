@@ -1,5 +1,26 @@
 # Changelog
 
+## 5.5.0 - unreleased
+
+### Changed
+
+- **`start_tgbot` asks for every system check but `urls`.** Django runs the checks before a
+  command's `handle`, and the URL checks resolve `ROOT_URLCONF` - in a project of any size, its
+  whole HTTP layer. On one Django Ninja project that meant importing every router with its
+  schemas, measured in the container at **2.33 s of CPU and 16.3 MB of resident memory**, paid by
+  a container that answers no request and only sends messages; the bot's own route is a webhook
+  the web tier serves. Narrowed rather than skipped: the remaining checks, this package's
+  included, are what catches a bad deploy at start-up instead of at the first message, and they
+  cost about a tenth of a second. The tags are read from the check registry rather than written
+  out, so a tag this package or a project's own packages register is still run.
+
+### Changes a project acts on
+
+None. A bot container starts the same way and runs the same checks less the URL ones; `manage.py
+check` in CI is untouched, and `--skip-checks` still turns the lot off. A project that depended
+on the bot container refusing to start over a broken `ROOT_URLCONF` now learns that from its web
+process, which is where the URLs are served.
+
 ## 5.4.0 - 2026-12-11
 
 ### Changed

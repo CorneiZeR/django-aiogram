@@ -4,6 +4,19 @@ What each major release changed, newest first — so an upgrade is read from the
 the lowest section that applies to the version you are on and work **up** the page, one release
 at a time: each covers a single hop and assumes the ones below it are done.
 
+# From 5.4 to 5.5
+
+**Nothing to do.** The bot container starts as it did and runs the same system checks less the
+URL ones: `start_tgbot` asks for every check tag but `urls`, because resolving `ROOT_URLCONF` in
+a container that answers no request costs what the project's whole HTTP layer costs to import
+(2.33 s of CPU and 16.3 MB of resident memory on one Django Ninja project). This package's own
+checks, the models and the caches still run there, so a bad deploy still fails at start-up;
+`manage.py check` is untouched, and `--skip-checks` still turns the lot off.
+
+One thing to know if you relied on it: a broken `ROOT_URLCONF` no longer stops the **bot**
+container from starting. The web process, which is where those URLs are served, still refuses.
+See **[Deployment](Deployment.md)**.
+
 # From 5.3 to 5.4
 
 **On RabbitMQ, upgrade pika to 1.5 or newer** — the extra now asks for `pika>=1.5`, so installing
