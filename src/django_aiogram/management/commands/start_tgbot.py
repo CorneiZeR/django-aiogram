@@ -14,6 +14,9 @@ from collections.abc import Callable
 from types import FrameType
 from typing import TYPE_CHECKING, Any
 
+from django.apps import apps
+from django.core.checks import Tags
+from django.core.checks.registry import registry
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management import BaseCommand, CommandError
 
@@ -139,10 +142,42 @@ def _send_raw_of(bot_id: int) -> 'Callable[..., Any]':
 Handler = Callable[[int, FrameType | None], Any] | int | None
 
 
+def _checks_a_bot_container_needs() -> tuple[str, ...]:
+    """Return every system check tag but ``urls``, read from the registry rather than written out.
+
+    Django runs the whole set before a command's ``handle``, and the ``urls`` checks resolve
+    ``ROOT_URLCONF``. In a project of any size that is the whole HTTP layer: on one Django Ninja
+    project it imported every router with its schemas, 2.33 s of CPU and 16.3 MB of resident memory,
+    in a container that serves no request and only sends messages. The bot's own route is a webhook
+    Telegram posts to the web process, never to this one.
+
+    Dropping the checks instead (``--skip-checks``) was the other option and is not what a container
+    wants: they are what catches a bad deploy at start-up rather than at the first message, and the
+    ones that matter here -- this package's own, the models, the caches -- cost about a tenth of a
+    second.
+
+    The tags are read from the registry because they are not Django's alone: this package registers
+    its own, a project's packages register theirs, and a list written here would silently stop running
+    whatever is added next. Asking the registry also means a tag that no longer exists cannot be
+    named, which ``check`` refuses outright.
+    """
+    if not apps.ready:
+        # Read once, when the class is created. Django loads a command only after ``django.setup()``,
+        # so this cannot happen on a server; it would mean an import early enough to see half a
+        # registry, and so a narrower set of checks than this says it runs.
+        msg = 'the bot asked for the check registry before the apps were loaded'
+        raise ImproperlyConfigured(msg)
+    return tuple(sorted(tag for tag in registry.tags_available() if tag != Tags.urls))
+
+
 class Command(BaseCommand):
     """Start the bot and the queue consumer, and stop them together."""
 
     help = 'Start telegram bot'
+
+    #: Every check but the URL ones: a bot container serves no HTTP, and asking for them builds the
+    #: project's whole URL configuration (see :func:`_checks_a_bot_container_needs`).
+    requires_system_checks = _checks_a_bot_container_needs()
 
     #: what --idle waits on; tests replace it so they can end the wait
     idle_event: threading.Event | None = None

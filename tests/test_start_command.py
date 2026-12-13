@@ -524,3 +524,38 @@ def test_the_consumer_is_not_started_by_the_shutdown_itself(monkeypatch, caplog)
     # is the passing case — so neither branch could fail
     assert 'consumer-started' not in events, f'the shutdown started a consumer: {events}'
     assert 'not starting the consumer' in caplog.text
+
+
+def test_starting_the_bot_asks_for_no_url_check(monkeypatch):
+    """The `urls` checks resolve ROOT_URLCONF, which in a project is its whole HTTP layer (#184).
+
+    What the command asked for, not what ran: this suite configures no ROOT_URLCONF, so the URL
+    checks are a no-op here whatever is asked, and a case watching them would pass either way.
+    """
+    asked: list[object] = []
+
+    def spy(**kwargs):
+        asked.append(kwargs.get('tags'))
+        return []
+
+    monkeypatch.setattr('django.core.checks.run_checks', spy)
+    monkeypatch.setattr(Command, 'handle', lambda self, *args, **options: None)
+
+    # skip_checks=False, because call_command skips them by default and this case is about them.
+    call_command('start_tgbot', skip_checks=False)
+
+    assert asked, 'the command ran no checks at all'
+    assert asked[0] is not None, 'the command asked for every check, URL configuration included'
+    assert 'urls' not in asked[0]
+
+
+def test_the_bot_asks_for_every_check_the_registry_has_but_the_url_ones(monkeypatch):
+    """Read from the registry, so a tag this package or a project's own adds is run, not skipped."""
+    from django.core.checks.registry import registry
+
+    registered = set(registry.tags_available())
+
+    # Without this the comparison holds for a registry that has no `urls` tag at all, and nothing
+    # would be excluded.
+    assert 'urls' in registered
+    assert set(Command.requires_system_checks) == registered - {'urls'}

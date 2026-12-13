@@ -47,6 +47,17 @@ That is the default transport. The shape does not change for the other three —
 container, everything else queueing — only the service it depends on and the settings that
 name it.
 
+**What the container checks at start-up.** Django runs its system checks before a management
+command, and `start_tgbot` asks for **every tag but `urls`** (5.5.0). The URL checks resolve
+`ROOT_URLCONF`, which in a project of any size is its whole HTTP layer: on one Django Ninja
+project that was every router with its schemas, 2.33 s of CPU and 16.3 MB of resident memory, in
+a container that answers no request. The bot's own route is a webhook Telegram posts to the web
+tier, never to this one — unless `--serve` is given, and that server is this command's own and
+not a URL configuration either. The rest of the checks still run, this package's included, so a
+bad deploy still fails here rather than at the first message; `--skip-checks` is still yours to
+pass if you want none. The set is read from the check registry, so a tag a project's own packages
+add is run too.
+
 **Redis Streams** needs no new service: the same server, a different data structure — provided
 that server is **7.0 or newer**, which the list does not require. Below it the transport refuses
 on first use rather than reporting a queue depth it cannot compute; see **[Redis Streams](Redis-Streams.md)**.
